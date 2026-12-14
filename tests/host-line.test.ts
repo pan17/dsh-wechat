@@ -4,15 +4,17 @@
  * Two DIFFERENT mechanisms declare the host requirement, and they are not
  * interchangeable:
  *
- *   1. `engines.dsh` is DECLARATIVE. `evaluatePluginCompatibility`
- *      (packages/boot/app-boot/src/plugin-compatibility.ts) returns early
- *      unless the manifest declares `peerDependencies`, and no host code reads
- *      `engines` at all. The reader that matters is `dshmarket`, which reads
- *      `engines.dsh` (top-level wins over `dsh.engines.dsh`) and evaluates it
- *      with `{ includePrerelease: true }`.
- *   2. `peerDependencies["@deepseek-ai/dsh"]` is ENFORCED. A mismatch makes the
- *      host SKIP the whole `dsh-wechat` bundle layer (profile.ts catches the
- *      throw into `skippedBundles`), so the bridge silently disappears.
+ *   1. `engines.dsh` decides ALONE whenever it is present. `unmetRequirements`
+ *      (packages/boot/app-boot/src/plugin-compatibility.ts) reads `engines.dsh`
+ *      first and, when it is declared, returns its verdict — `peerDependencies`
+ *      are then never consulted. On 0.2.x this field was declarative only (the
+ *      host read `peerDependencies`, and `dshmarket` was the sole reader of
+ *      `engines.dsh`); 0.3.0 changed that. Both readers evaluate with
+ *      `{ includePrerelease: true }`.
+ *   2. `peerDependencies["@deepseek-ai/dsh"]` is the ENFORCED fallback, used
+ *      only when no `engines.dsh` is declared. A mismatch makes the host SKIP
+ *      the whole `dsh-wechat` bundle layer (profile.ts catches the throw into
+ *      `skippedBundles`), so the bridge silently disappears.
  *
  * The declaration drifted wrong three times before:
  *
@@ -22,12 +24,16 @@
  *      predecessor was `>=0.2.0-rc.2`.
  *   3. `>=0.2.0-rc.2` alone — the real predecessor. Correct floor, but no
  *      ceiling, so it admitted `0.3.0` and `1.0.0`.
+ *   4. `>=0.2.1-0 <0.3.0-0` — correct while `engines.dsh` was declarative, but
+ *      0.3.0 made it the deciding field, so the whole 0.3.x line skipped the
+ *      bundle. Widened to `<0.4.0-0` after checking the 0.3.0-rc.1 host still
+ *      exposes every surface this plugin uses.
  *
- * The range is now ONE arm, `>=0.2.1-0 <0.3.0-0`, used verbatim in both
+ * The range is now ONE arm, `>=0.2.1-0 <0.4.0-0`, used verbatim in both
  * fields. Per-tuple enumeration (as an earlier revision used) is unnecessary:
- * the only consumer evaluates with `includePrerelease: true`, where a single
- * arm already admits every 0.2.x prerelease — and enumeration could never be
- * complete anyway, since each new 0.2.x tuple would need another arm.
+ * both consumers evaluate with `includePrerelease: true`, where a single arm
+ * already admits every 0.2.x/0.3.x prerelease — and enumeration could never be
+ * complete anyway, since each new prerelease tuple would need another arm.
  */
 
 import { describe, expect, it } from "vitest";
@@ -54,7 +60,25 @@ const MUST_ADMIT = [
   "0.2.2",
   "0.2.3",
   "0.2.99",
+  // The 0.3.x line this plugin now runs on: 0.3.0-rc.1 is the host the
+  // adaptation was verified against, and a stable 0.3.0 must not become a
+  // surprise regression for whoever upgrades on release day.
+  "0.3.0",
+  "0.3.1",
+  "0.3.99",
 ];
+
+/**
+ * Versions admitted ONLY because consumers evaluate with `includePrerelease`.
+ *
+ * Semver's plain semantics admit a prerelease only when a comparator names the
+ * same `major.minor.patch` tuple: `0.2.1-0` is admitted plainly because the
+ * floor is on that tuple, while `0.3.0-rc.1` sits inside the range yet on a
+ * tuple no comparator names. Both the host (`evaluatePluginCompatibility`) and
+ * `dshmarket` always pass `{ includePrerelease: true }`, which is what makes
+ * the shipped declaration admit the running rc host.
+ */
+const MUST_ADMIT_UNDER_INCLUDE_PRERELEASE = ["0.3.0-0", "0.3.0-rc.1", "0.3.1-rc.1", "0.3.0-alpha.1"];
 
 /** Versions it must reject, under plain AND includePrerelease. */
 const MUST_REJECT = [
@@ -68,9 +92,9 @@ const MUST_REJECT = [
   "0.2.0-rc.2",
   "0.2.0",
   // The unbounded predecessor admitted all of these; the ceiling must not.
-  "0.3.0-0",
-  "0.3.0-rc.1",
-  "0.3.0",
+  "0.4.0-0",
+  "0.4.0-rc.1",
+  "0.4.0",
   "1.0.0",
 ];
 
@@ -87,6 +111,16 @@ describe("engines.dsh declares the host lines this plugin actually runs on", () 
       `includePrerelease: ${version}`,
     ).toBe(true);
   });
+
+  it.each(MUST_ADMIT_UNDER_INCLUDE_PRERELEASE)(
+    "admits %s under the consumers' includePrerelease semantics",
+    (version) => {
+      expect(
+        semver.satisfies(version, RANGE, { includePrerelease: true }),
+        `includePrerelease: ${version}`,
+      ).toBe(true);
+    },
+  );
 
   it.each(MUST_REJECT)("rejects %s under both semver semantics", (version) => {
     expect(semver.satisfies(version, RANGE), `plain: ${version}`).toBe(false);
@@ -115,14 +149,14 @@ describe("engines.dsh declares the host lines this plugin actually runs on", () 
     }
   });
 
-  it("keeps the 0.3.0 line out even when prereleases are included", () => {
-    // `<0.3.0` alone would admit `0.3.0-rc.1` under includePrerelease; the
+  it("keeps the 0.4.0 line out even when prereleases are included", () => {
+    // `<0.4.0` alone would admit `0.4.0-rc.1` under includePrerelease; the
     // `-0` fence post is what closes that hole.
-    expect(semver.satisfies("0.3.0-rc.1", ">=0.2.1-0 <0.3.0", { includePrerelease: true })).toBe(
+    expect(semver.satisfies("0.4.0-rc.1", ">=0.2.1-0 <0.4.0", { includePrerelease: true })).toBe(
       true,
     );
     expect(
-      semver.satisfies("0.3.0-rc.1", ">=0.2.1-0 <0.3.0-0", { includePrerelease: true }),
+      semver.satisfies("0.4.0-rc.1", ">=0.2.1-0 <0.4.0-0", { includePrerelease: true }),
     ).toBe(false);
   });
 });
@@ -135,9 +169,11 @@ describe("@deepseek-ai/dsh peer turns the declarative claim into an enforced one
     expect(PEER).toBe(RANGE);
   });
 
-  it("admits the running host runtime (0.2.1-rc.2)", () => {
+  it("admits the running host runtime (0.3.0-rc.1)", () => {
     // The host evaluates peers with `{ includePrerelease: true }`
     // (`semver.satisfies(runtimeVersion, requirement, { includePrerelease: true })`).
+    expect(semver.satisfies("0.3.0-rc.1", PEER, { includePrerelease: true })).toBe(true);
+    // The 0.2.x floor stays admitted: this is a widened ceiling, not a move.
     expect(semver.satisfies("0.2.1-rc.2", PEER, { includePrerelease: true })).toBe(true);
   });
 
@@ -166,7 +202,7 @@ describe("@deepseek-ai/dsh peer turns the declarative claim into an enforced one
     // `evaluatePluginCompatibility` only reads `peerDependencies`, so a wrong
     // range is rejected (and the bundle skipped) either way.
     expect(semver.satisfies("99.0.0", PEER, { includePrerelease: true })).toBe(false);
-    expect(semver.satisfies("0.3.0", PEER, { includePrerelease: true })).toBe(false);
+    expect(semver.satisfies("0.4.0", PEER, { includePrerelease: true })).toBe(false);
   });
 });
 
@@ -191,6 +227,10 @@ describe("PUBLISH.md documents the declaration that actually ships", () => {
   });
 
   it("warns that the ceiling needs the -0 fence post", () => {
-    expect(publishDoc).toContain("<0.3.0-0");
+    // Derive the fence post from the live range instead of hard-coding a
+    // version: the doc must keep the warning right when the ceiling moves.
+    const ceiling = RANGE.split(" ").find((arm) => arm.startsWith("<"));
+    expect(ceiling).toBeTruthy();
+    expect(publishDoc).toContain(ceiling as string);
   });
 });
