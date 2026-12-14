@@ -5,6 +5,8 @@
 
 ## [Unreleased]
 
+## [0.17.2] - 2026-12-14
+
 ### Changed
 
 - **兼容 DeepSeek Harness 0.3.0-rc.1。** `engines.dsh` 与 `@deepseek-ai/dsh` peer 都扩到 0.2/0.3 双线：`>=0.2.1-0 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0`。0.3 的 `evaluatePluginCompatibility` 优先读 `engines.dsh`，旧范围会把整个插件判为不兼容。
