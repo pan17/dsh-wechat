@@ -364,13 +364,15 @@ bash scripts/ci-local.sh    # Linux / macOS / Windows 的 WSL 里都可用
 
 ## 宿主版本兼容
 
-当前版本针对 **DeepSeek Harness `>=0.2.1-0 <0.3.0-0`** 的宿主 API；仓库本身不依赖任何 `@deepseek-ai/dsh-*` 运行时包（`peerDependencies` 里的 `@deepseek-ai/dsh` 是**宿主契约声明**，不是依赖，并已标 `optional` 以免安装时把整个 harness 拖进 profile）。宿主版本要求写了两处、值完全一致：
+当前版本针对 **DeepSeek Harness `>=0.2.1-0 <0.4.0-0`** 的宿主 API；仓库本身不依赖任何 `@deepseek-ai/dsh-*` 运行时包（`peerDependencies` 里的 `@deepseek-ai/dsh` 是**宿主契约声明**，不是依赖，并已标 `optional` 以免安装时把整个 harness 拖进 profile）。宿主版本要求写了两处、值完全一致：
 
-- `engines.dsh` —— **声明性**。宿主 `evaluatePluginCompatibility` 只校验 `peerDependencies`，**没有任何代码读 `engines`**；真正读它的是插件市场 `dshmarket`（顶层 `engines.dsh` 优先于嵌套 `dsh.engines.dsh`），且固定以 `{ includePrerelease: true }` 求值。
-- `peerDependencies["@deepseek-ai/dsh"]` —— **强制**。不匹配时宿主会**跳过整个 `dsh-wechat` bundle**（`profile.ts` 抛错 → `skippedBundles`，并在每次启动时向 stderr 写一行 `skipping profile bundle`），插件在桌面端表现为消失。
+- `engines.dsh` —— **0.3.0 起是唯一门禁**。`unmetRequirements`（`dsh-app-boot/src/plugin-compatibility.ts`）先读它，**只要该字段存在就由它单独判定，`peerDependencies` 完全不被读取**。0.2.x 上它只是声明性的（宿主不读，唯一读者是插件市场 `dshmarket`，顶层 `engines.dsh` 优先于嵌套 `dsh.engines.dsh`）。两个读者都以 `{ includePrerelease: true }` 求值。
+- `peerDependencies["@deepseek-ai/dsh"]` —— **强制，但只是兜底**：仅在 manifest **没有**声明 `engines.dsh` 时生效。不匹配时宿主会**跳过整个 `dsh-wechat` bundle**（`profile.ts` 抛错 → `skippedBundles`，并在每次启动时向 stderr 写一行 `skipping profile bundle`），插件在桌面端表现为消失。
   - 该 peer 必须同时标 `peerDependenciesMeta.optional`。实测（`pnpm pack` 后 tarball 安装）：不加 `optional` 会**安装失败**（`exit=1`）——peer 被当成真实依赖解析，`@deepseek-ai/dsh` 元包带 82 条 dependencies，会拉进 530 个包并撞上未发布包 `@deepseek-ai/dsh-type-meta` 的 npm 404；即使能解析，lockfile 也会从 28 行膨胀到 8199 行。加 `optional` 后 `exit=0`、lockfile 28 行。宿主门禁**不读** `peerDependenciesMeta`，所以强制力不受影响。
 
-范围只有一段 arm，因为前发布元组枚举并无必要：唯一消费者在 `includePrerelease` 语义下求值，一条 `>=0.2.1-0 <0.3.0-0` 已放行全部 0.2.x 前发布版；而枚举永远补不全（每来一个新的 0.2.x 元组都得再加一条）。上界必须写成 `<0.3.0-0` 而非 `<0.3.0`——后者在 `includePrerelease` 下会放行 `0.3.0-rc.1`。`tests/host-line.test.ts` 用真实 `semver` 把这张准入/拒绝矩阵与两处声明的一致性钉死。
+范围只有一段 arm，因为前发布元组枚举并无必要：消费者在 `includePrerelease` 语义下求值，一条 `>=0.2.1-0 <0.4.0-0` 已放行全部 0.2.x/0.3.x 前发布版；而枚举永远补不全（每来一个新的前发布元组都得再加一条）。上界必须写成 `<0.4.0-0` 而非 `<0.4.0`——后者在 `includePrerelease` 下会放行 `0.4.0-rc.1`。`tests/host-line.test.ts` 用真实 `semver` 把这张准入/拒绝矩阵与两处声明的一致性钉死。
+
+> **为什么放行 0.3.x。** 0.3.0-rc.1 的 `unmetRequirements`（`dsh-app-boot/src/plugin-compatibility.ts`）**先看 `engines.dsh`：存在即由它单独判定，`peerDependencies` 被完全忽略**。所以在 0.3.x 上，`engines.dsh` 从「声明性字段」变成唯一门禁，上界写死 `<0.3.0-0` 会让整条 0.3 线把本插件的 bundle 直接跳过（桌面端表现为插件消失，stderr 一行 `skipping profile bundle`）。实测 0.3.0-rc.1 里本插件依赖的宿主面仍然齐全：`agent/request` 瀑布、`system-prompt/assemble`、`approval/request`、`turn/start`/`turn/end`、`session/disposed`，以及 `commands`/`tools`/`webServer`/`sessionProjections`/`sessionSkillCatalog`/`fileReferences`/`sessionReferenceResolver`/`skills`/`jobs`/`slots`/`agents` 等服务，注入的两个 client 包 `dsh-client-ui-settings`、`dsh-client-ui-slots` 也都还在；插件本身按能力探测降级（`ctx.inject` 不可用就关闭对应功能），不硬编码版本号。
 
 > **与生态另一种写法的对比**：`@anysearch/anysearch-dsh` 不写 `engines.dsh`，而是对**具体子包**声明 `peerDependencies`（`@deepseek-ai/dsh-tools`、`@deepseek-ai/dsh-web` 等）且大多用 `"*"`，其 `docs/dsh-compatibility.md` 明确说这是「默认放行新 DSH 版本、矩阵只记录已验证版本而非安装白名单」。两者取舍不同：`"*"` 换来「新宿主版本无需改 manifest」，代价是**放弃版本防护**（`*` 连 `99.0.0` 都放行）；本仓选择精确区间，代价是 DSH 大版本升级时要主动更新声明。注意 anysearch 那套用 `"*"` 无法照搬到一个元包 peer 上——`@deepseek-ai/dsh` 是聚合包，解析它就会拉整棵依赖树。
 

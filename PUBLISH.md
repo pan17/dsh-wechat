@@ -37,25 +37,27 @@ CHANGELOG.md 是 GitHub Release Notes 的数据源，以下情况**需要更新*
 
 | 字段 | 谁在读 | 写错的后果 |
 |---|---|---|
-| `engines.dsh` | **只有**插件市场 `dshmarket`（宿主代码零处读它） | 市场展示的兼容性错误；不拦安装 |
-| `peerDependencies["@deepseek-ai/dsh"]` | **宿主 `evaluatePluginCompatibility`，强制** | **整个 bundle 被跳过**，插件在桌面端消失 |
+| `engines.dsh` | 插件市场 `dshmarket`；**0.3.0 起宿主也读**（见下） | 市场展示兼容性错误；0.3.x 宿主会跳过 bundle |
+| `peerDependencies["@deepseek-ai/dsh"]` | **宿主 `evaluatePluginCompatibility`，强制**；但仅在**没有** `engines.dsh` 时生效 | **整个 bundle 被跳过**，插件在桌面端消失 |
+
+> **0.3.0 的判定顺序变了。** 0.2.x 的 `unmetRequirements` 直接读 `peerDependencies`；0.3.0-rc.1 先看 `engines.dsh`——**存在即由它单独决定，peer 被完全忽略**（`dsh-app-boot/src/plugin-compatibility.ts`）。所以两处值必须逐字相同这一条，在 0.3.x 上从「避免不一致」升级为「engines 就是唯一门禁」。
 
 当前值（两处一致）：
 
 ```json
-"engines": { "dsh": ">=0.2.1-0 <0.3.0-0" },
-"peerDependencies": { "@deepseek-ai/dsh": ">=0.2.1-0 <0.3.0-0" },
+"engines": { "dsh": ">=0.2.1-0 <0.4.0-0" },
+"peerDependencies": { "@deepseek-ai/dsh": ">=0.2.1-0 <0.4.0-0" },
 "peerDependenciesMeta": { "@deepseek-ai/dsh": { "optional": true } }
 ```
 
 改这个范围时必须遵守四条，每条都有实测依据：
 
-1. **必须带上界。** 只写 `>=0.2.1-0` 会把 `0.3.0`、`1.0.0` 判为兼容（这正是旧值的缺陷）。
-2. **上界必须是 `<0.3.0-0`，不能写 `<0.3.0`。** 宿主与市场都以 `{ includePrerelease: true }` 求值，`<0.3.0` 会放行 `0.3.0-rc.1`。
+1. **必须带上界。** 只写 `>=0.2.1-0` 会把所有未来大版本（含 `1.0.0`）判为兼容（这正是旧值的缺陷）。
+2. **上界必须写成 `<X.Y.0-0`，不能写 `<X.Y.0`。** 宿主与市场都以 `{ includePrerelease: true }` 求值，`<0.4.0` 会放行 `0.4.0-rc.1`；当前上界是 `<0.4.0-0`。
 3. **peer 必须同时标 `peerDependenciesMeta.optional`。** 不加会**安装失败**：peer 被当成真实依赖解析，`@deepseek-ai/dsh` 是带 82 条 dependencies 的元包，会拉进 530 个包并撞上未发布包 `@deepseek-ai/dsh-type-meta` 的 npm 404。宿主门禁**不读** `peerDependenciesMeta`，所以标 `optional` 不影响强制力。
-4. **不要改用前发布元组枚举。** 唯一消费者在 `includePrerelease` 语义下求值，单段 arm 已覆盖全部 0.2.x 前发布版；枚举永远补不全（每出现一个新的 0.2.x 元组都要再加一段）。
+4. **不要改用前发布元组枚举。** 消费者都在 `includePrerelease` 语义下求值，单段 arm 已覆盖全部 0.2.x/0.3.x 前发布版；枚举永远补不全（每出现一个新的前发布元组都要再加一段）。
 
-改完直接跑测试即可验证——`tests/host-line.test.ts` 已把准入/拒绝矩阵、两处声明的一致性、`optional` 标记、以及 `<0.3.0` 会漏 `0.3.0-rc.1` 这些全部钉死，写错会立刻变红。
+改完直接跑测试即可验证——`tests/host-line.test.ts` 已把准入/拒绝矩阵、两处声明的一致性、`optional` 标记、以及 `<0.4.0` 会漏 `0.4.0-rc.1` 这些全部钉死，写错会立刻变红。
 
 ---
 

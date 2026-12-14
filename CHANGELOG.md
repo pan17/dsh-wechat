@@ -5,6 +5,14 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **DSH 0.3.x 宿主上插件整条 bundle 被跳过（桌面端表现为插件消失）。** `engines.dsh` / `@deepseek-ai/dsh` peer 的上界写的是 `<0.3.0-0`，而 0.3.0 起宿主的 `unmetRequirements`（`dsh-app-boot/src/plugin-compatibility.ts`）**先读 `engines.dsh`，只要该字段存在就由它单独判定，`peerDependencies` 被完全忽略**——0.2.x 上「engines 是声明性字段、宿主零处读它」的前提在 0.3 已经不成立。
+  - 两处声明同时放宽到 `>=0.2.1-0 <0.4.0-0`：上界抬到 0.4 线， 下界不动（0.1.x 与 0.2.0 线仍被拒绝），值逐字相同。上界保留 `-0` 栅栏：写 `<0.4.0` 会在 `includePrerelease` 语义下放行 `0.4.0-rc.1`。
+  - 放行 0.3.x 前核对过 0.3.0-rc.1 的宿主面：本插件用到的 `agent/request`、`system-prompt/assemble`、`approval/request`、`turn/start`/`turn/end`、`session/disposed` 事件，以及 `commands`/`tools`/`webServer`/`sessionProjections`/`sessionSkillCatalog`/`fileReferences`/`sessionReferenceResolver`/`skills`/`jobs`/`slots`/`agents` 服务全部仍在；注入的 `dsh-client-ui-settings` 与 `dsh-client-ui-slots` 也仍在。插件本身按能力探测降级（`ctx.inject` 不可用就关闭对应功能），不硬编码版本号，因此不依赖 0.3 的具体次版本。
+  - `tests/host-line.test.ts`：准入矩阵补 `0.3.0-0`/`0.3.0-rc.1`/`0.3.0`/`0.3.1`/`0.3.99`，拒绝矩阵从 `0.3.0*` 换成 `0.4.0-0`/`0.4.0-rc.1`/`0.4.0`/`1.0.0`。新增 `MUST_ADMIT_UNDER_INCLUDE_PRERELEASE` 一组：`0.3.0-rc.1` 这类前发布版在 plain 语义下不被命中（没有 comparator 落在同一 `major.minor.patch` 元组上），只有 `includePrerelease` 放行——两个真实消费者用的都是后者，所以这正是发布声明实际生效的语义。PUBLISH.md 的栅栏断言改为从 `engines.dsh` 里推导上界，上界再动一次也不会失守。
+  - `PUBLISH.md` / `docs/DEVELOPMENT.md` / `README.md` 同步：改正「宿主代码零处读 `engines`」这一已过期说法，写清 0.3.0 的判定顺序（engines 存在即独占判定，peer 仅在缺失时兜底），这条在 0.3.x 上从「避免不一致」升级为「engines 就是唯一门禁」。
+
 ## [0.17.1] - 2026-11-25
 
 ### Fixed
