@@ -5,6 +5,16 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **兼容 DeepSeek Harness 0.3.0-rc.1。** `engines.dsh` 与 `@deepseek-ai/dsh` peer 都扩到 0.2/0.3 双线：`>=0.2.1-0 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0`。0.3 的 `evaluatePluginCompatibility` 优先读 `engines.dsh`，旧范围会把整个插件判为不兼容。
+- **会话列表的零 I/O 提示改走 0.3 的 `sessionProjections.getProjectionsFromCache`。** `sessionProjectionCache.cachedSnapshot` 在 0.3 已移除；新路径保留标题、preset、最近活动提示，0.2.x 继续走旧缓存服务。
+- **`/preset switch` 的“已开始”判定改读 `agentPresetSelectable`。** 0.3 允许没有 preset 记录的历史会话继续切换 preset；旧 `turnBoundary.lastTurn > 0` 会误报“会话已开始”。没有该投影的 0.2.x 仍回退旧判定。
+
+### Fixed
+
+- 补充 0.3 兼容性测试：新投影缓存路径、`agentPresetSelectable` 的 `unrecorded` / `recorded` / `started` 三种状态，以及 host-line 的 0.2/0.3 准入矩阵。
+
 ## [0.17.1] - 2026-11-25
 
 ### Fixed

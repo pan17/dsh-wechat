@@ -9,8 +9,8 @@
  * The persistence layer keeps each session as a multi-frame Zstandard
  * file at `$DSH_HOME/sessions/${projectKey(cwd)}/${encodeSegment(id)}/`.
  * Format v0 is `session.jsonl.zstd`; later generations are
- * `session.vN.jsonl.zstd` (DSH 0.1.5 writes v3). Host `open()` picks the
- * highest generation; this reader does the same.
+ * `session.vN.jsonl.zstd` (DSH 0.1.5 wrote v3; DSH 0.3 writes v4). Host
+ * `open()` picks the highest generation; this reader does the same.
  *
  * This module therefore:
  *   - caches folded facts against (path, size, mtime)

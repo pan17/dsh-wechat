@@ -279,23 +279,55 @@ export interface ProjectionSnapshotSurface {
  *
  * `snapshot` is what `/status` needs (the whole values map). `stateOf` is the
  * single-key read the host itself uses for one projection value — the preset
- * switch needs `turnBoundary` to answer "has this session started?", which is
- * the exact predicate the host's own `agentPresets.select` enforces. Both are
- * optional-shaped (declared, not required) so an older host without
- * `stateOf` degrades to the event-fold heuristic instead of throwing.
+ * switch needs `turnBoundary` / `agentPresetSelectable` to answer "can this
+ * session still change preset?", which is the predicate the host's own
+ * `agentPresets.select` enforces.
+ *
+ * `getProjectionsFromCache` is the 0.3 replacement for the old
+ * `ctx.sessionProjectionCache.cachedSnapshot` read face. It is optional-shaped
+ * (like `stateOf`) so 0.2.x hosts, where that method does not exist, keep
+ * using the legacy cache path and event-fold heuristic instead of throwing.
  */
 export interface SessionProjectionService {
-  snapshot(session: AgentSessionLike): ProjectionSnapshotSurface;
+  snapshot(session: AgentSessionLike, keys?: readonly string[]): ProjectionSnapshotSurface;
+  /** DSH 0.3 replacement for `snapshot`; same values, undeprecated read face. */
+  getProjections?(session: AgentSessionLike, keys?: readonly string[]): ProjectionSnapshotSurface;
   /** Host `stateOf(session, key)` — one projection value, or undefined. */
   stateOf?(session: AgentSessionLike, key: string): unknown;
+  /**
+   * Zero-I/O read from the persisted projection cache. DSH 0.3 removed the
+   * equivalent `ctx.sessionProjectionCache.cachedSnapshot`; 0.2.x hosts do not
+   * expose this method and fall back to the old cache service.
+   */
+  getProjectionsFromCache?(
+    header: {
+      readonly version: number;
+      readonly id: string;
+      readonly createdAt: number;
+    },
+    keys?: readonly string[],
+    options?: { readonly acceptLowerFormatVersion?: boolean },
+  ): ProjectionSnapshotSurface | undefined;
 }
+
+/**
+ * Raw `agentPresetSelectable` projection state (`@deepseek-ai/dsh-agent-preset-registry`).
+ *
+ * `stateOf` returns the raw state; the wire view at `snapshot()` maps it to
+ * `state !== "started"`. `unrecorded` stays selectable even after history
+ * turns, `recorded` is selectable until the first turn under that preset,
+ * and `started` is permanently locked.
+ */
+export type AgentPresetSelectableState = "unrecorded" | "recorded" | "started";
 
 /**
  * Host `turnBoundary` projection state (`@deepseek-ai/dsh-agent` loop).
  *
  * `openTurnStartSeq !== null` means a turn is running; `lastTurn > 0` means at
- * least one turn has completed. Both cases make a session "already started",
- * which is exactly what locks its agent preset.
+ * least one turn has completed. An open turn always locks the preset; on 0.2.x
+ * fallback, `lastTurn > 0` also means the session has started. DSH 0.3's
+ * `agentPresetSelectable` is finer-grained: a session that records no preset
+ * stays selectable even after history turns.
  */
 export interface TurnBoundaryState {
   readonly openTurnStartSeq?: number | null;

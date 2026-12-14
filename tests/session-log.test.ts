@@ -75,6 +75,9 @@ async function writeLog(opts: {
     id: sessionId,
     createdAt: Date.now(),
     cwd,
+    // DSH 0.3 (session format v4) always records these two fields; v3
+    // fixtures do not need them, but the parser must ignore them either way.
+    ...(version >= 4 ? { isSeeded: false, delegationDepth: 0 } : {}),
     ...(headerAgentPreset ? { agentPreset: headerAgentPreset } : {}),
   });
   const frames = [await zstdCompressBuffer(Buffer.from(header + "\n"))];
@@ -257,11 +260,13 @@ describe("session-log runtime preset cache", () => {
   });
 });
 
-describe("session-log generation filenames (DSH 0.1.5 V3)", () => {  it("parseGenerationLogFilename accepts canonical names only", () => {
+describe("session-log generation filenames (DSH 0.3 V4)", () => {
+  it("parseGenerationLogFilename accepts canonical names only", () => {
     expect(log.parseGenerationLogFilename("session.jsonl")).toBe(0);
     expect(log.parseGenerationLogFilename("session.jsonl.zstd")).toBe(0);
     expect(log.parseGenerationLogFilename("session.v2.jsonl.zstd")).toBe(2);
     expect(log.parseGenerationLogFilename("session.v3.jsonl")).toBe(3);
+    expect(log.parseGenerationLogFilename("session.v4.jsonl.zstd")).toBe(4);
     expect(log.parseGenerationLogFilename("session.v0.jsonl.zstd")).toBeUndefined();
     expect(log.parseGenerationLogFilename("session.v03.jsonl.zstd")).toBeUndefined();
     expect(log.parseGenerationLogFilename("session.tmp.jsonl.zstd")).toBeUndefined();
@@ -297,6 +302,23 @@ describe("session-log generation filenames (DSH 0.1.5 V3)", () => {  it("parseGe
       preset: "cordis",
       title: undefined,
       lastUserMessageTime: 77,
+    });
+  });
+
+  it("reads a v4 artifact when that is the only generation", async () => {
+    const cwd = "C:\\work";
+    await writeLog({
+      dshHome, cwd, sessionId: "s-v4",
+      headerAgentPreset: "cordis",
+      filename: "session.v4.jsonl.zstd",
+      version: 4,
+      events: [{ type: "user/message", data: { source: { kind: "user" } }, time: 88 }],
+    });
+    expect(log.locateSessionLog(cwd, "s-v4", dshHome)?.endsWith("session.v4.jsonl.zstd")).toBe(true);
+    expect(log.readSessionListFacts(cwd, "s-v4", dshHome)).toEqual({
+      preset: "cordis",
+      title: undefined,
+      lastUserMessageTime: 88,
     });
   });
 

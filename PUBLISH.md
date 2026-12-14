@@ -37,25 +37,26 @@ CHANGELOG.md 是 GitHub Release Notes 的数据源，以下情况**需要更新*
 
 | 字段 | 谁在读 | 写错的后果 |
 |---|---|---|
-| `engines.dsh` | **只有**插件市场 `dshmarket`（宿主代码零处读它） | 市场展示的兼容性错误；不拦安装 |
-| `peerDependencies["@deepseek-ai/dsh"]` | **宿主 `evaluatePluginCompatibility`，强制** | **整个 bundle 被跳过**，插件在桌面端消失 |
+| `engines.dsh` | 宿主 `evaluatePluginCompatibility`（0.3 起**优先且单独决定**，有它时不再看 peer）与插件市场 `dshmarket` | 宿主直接拒绝安装/跳过 bundle；市场展示兼容性错误 |
+| `peerDependencies["@deepseek-ai/dsh"]` | 仅在缺少 `engines.dsh` 时作为宿主兜底；npm/pnpm 的 peer 解析也会参考 | 有 `engines.dsh` 时宿主不再用它；缺少 engines 时用于兼容判定 |
 
 当前值（两处一致）：
 
 ```json
-"engines": { "dsh": ">=0.2.1-0 <0.3.0-0" },
-"peerDependencies": { "@deepseek-ai/dsh": ">=0.2.1-0 <0.3.0-0" },
+"engines": { "dsh": ">=0.2.1-0 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0" },
+"peerDependencies": { "@deepseek-ai/dsh": ">=0.2.1-0 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0" },
 "peerDependenciesMeta": { "@deepseek-ai/dsh": { "optional": true } }
 ```
 
-改这个范围时必须遵守四条，每条都有实测依据：
+改这个范围时必须遵守五条，每条都有实测依据：
 
-1. **必须带上界。** 只写 `>=0.2.1-0` 会把 `0.3.0`、`1.0.0` 判为兼容（这正是旧值的缺陷）。
-2. **上界必须是 `<0.3.0-0`，不能写 `<0.3.0`。** 宿主与市场都以 `{ includePrerelease: true }` 求值，`<0.3.0` 会放行 `0.3.0-rc.1`。
-3. **peer 必须同时标 `peerDependenciesMeta.optional`。** 不加会**安装失败**：peer 被当成真实依赖解析，`@deepseek-ai/dsh` 是带 82 条 dependencies 的元包，会拉进 530 个包并撞上未发布包 `@deepseek-ai/dsh-type-meta` 的 npm 404。宿主门禁**不读** `peerDependenciesMeta`，所以标 `optional` 不影响强制力。
-4. **不要改用前发布元组枚举。** 唯一消费者在 `includePrerelease` 语义下求值，单段 arm 已覆盖全部 0.2.x 前发布版；枚举永远补不全（每出现一个新的 0.2.x 元组都要再加一段）。
+1. **必须带上界。** 只写 `>=0.2.1-0` 会把 `0.4.0`、`1.0.0` 判为兼容（这正是旧值的缺陷）。
+2. **0.2 与 0.3 两条线分开写。** 不能用 `<0.3.0-0` 再包住 0.3：`0.3.0-rc.1` 属于 0.3 前发布线，必须由 `>=0.3.0-rc.1 <0.4.0-0` 单独放行。
+3. **peer 必须同时标 `peerDependenciesMeta.optional`。** 不加会**安装失败**：peer 被当成真实依赖解析，`@deepseek-ai/dsh` 是带几十条 dependencies 的元包，会拉进整棵依赖树。宿主门禁**不读** `peerDependenciesMeta`，所以标 `optional` 不影响强制力。
+4. **不要用前发布元组枚举。** `includePrerelease` 语义下，`>=0.3.0-rc.1 <0.4.0-0` 已覆盖整条 0.3.x 线；枚举永远补不全。
+5. **改完同步 `package-lock.json`。** 执行 `npm install --package-lock-only`，否则 `npm ci` 会因 lockfile 与 manifest 不一致而失败。
 
-改完直接跑测试即可验证——`tests/host-line.test.ts` 已把准入/拒绝矩阵、两处声明的一致性、`optional` 标记、以及 `<0.3.0` 会漏 `0.3.0-rc.1` 这些全部钉死，写错会立刻变红。
+改完直接跑测试即可验证——`tests/host-line.test.ts` 已把 0.2/0.3 两条线的准入/拒绝矩阵、两处声明的一致性、`optional` 标记，以及 0.3 前发布线必须由独立 arm 放行这些全部钉死，写错会立刻变红。
 
 ---
 

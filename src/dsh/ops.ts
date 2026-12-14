@@ -154,7 +154,12 @@ export interface SessionListFacts {
   lastUserMessageTime?: number;
 }
 
-/** Durable projection-cache snapshot used as a zero-I/O listing hint. */
+/**
+ * Legacy 0.2.x durable projection-cache snapshot used as a zero-I/O listing
+ * hint. DSH 0.3 removed `cachedSnapshot`; {@link DshOps.cachedListHint} prefers
+ * `sessionProjections.getProjectionsFromCache` and only reaches this service
+ * when the newer read face is absent.
+ */
 interface ProjectionCacheService {
   /**
    * DSH 0.1.7+ takes an optional projection-key filter as the second
@@ -163,7 +168,7 @@ interface ProjectionCacheService {
    * `number 0 is not iterable` on every 0.2.x host, which the caller's
    * try/catch swallowed into a silent loss of the cache hint.
    */
-  cachedSnapshot(
+  cachedSnapshot?(
     header: SessionHeader,
     keys?: readonly string[],
   ): { values?: Record<string, unknown> } | undefined;
@@ -774,11 +779,7 @@ export class DshOps {
   /** Zero-I/O listing hint from the host projection cache (same source as the GUI sidebar). */
   private cachedListHint(header: SessionHeader | undefined): SessionListFacts | undefined {
     if (!header) return undefined;
-    const cache = this.get<ProjectionCacheService>("sessionProjectionCache");
-    if (!cache || typeof cache.cachedSnapshot !== "function") return undefined;
-    try {
-      const snap = cache.cachedSnapshot(header);
-      const values = snap?.values;
+    const factsFrom = (values: Record<string, unknown> | undefined): SessionListFacts | undefined => {
       if (!values) return undefined;
       const hint: SessionListFacts = {};
       const meta = values.sessionListMetadata;
@@ -789,6 +790,30 @@ export class DshOps {
       const title = values.title;
       if (typeof title === "string" && title.length > 0) hint.title = title;
       return hint;
+    };
+
+    // DSH 0.3 removed sessionProjectionCache.cachedSnapshot; the replacement
+    // is a zero-I/O read on the projection registry itself. Keep the old
+    // service path below as the 0.2.x fallback.
+    const projections = this.get<SessionProjectionService>("sessionProjections");
+    if (projections?.getProjectionsFromCache) {
+      try {
+        const snap = projections.getProjectionsFromCache(
+          header,
+          ["title", "sessionListMetadata"],
+          { acceptLowerFormatVersion: true },
+        );
+        const hint = factsFrom(snap?.values);
+        if (hint && (hint.title !== undefined || hint.lastUserMessageTime !== undefined)) return hint;
+      } catch {
+        // fall through to the legacy cache service, then to the log fold
+      }
+    }
+
+    const cache = this.get<ProjectionCacheService>("sessionProjectionCache");
+    if (!cache || typeof cache.cachedSnapshot !== "function") return undefined;
+    try {
+      return factsFrom(cache.cachedSnapshot(header)?.values);
     } catch {
       return undefined;
     }
@@ -1359,14 +1384,50 @@ export class DshOps {
 
   /**
    * Whether a session is still "not started" — the one state in which DSH lets
-   * its agent preset change. Mirrors the host predicate exactly
-   * (`agent-presets.select` reads the `turnBoundary` projection and refuses
-   * when a turn is open or a turn has already completed), falling back to a log
-   * fold on hosts that predate the projection.
+   * its agent preset change.
+   *
+   * DSH 0.3 exposes `agentPresetSelectable`: a Session that records no preset
+   * stays selectable whatever turns its log holds, while a turn that starts
+   * under the recorded preset fixes it. Reading that projection mirrors
+   * `agent-presets.select` exactly. The older `turnBoundary` check remains as
+   * a fallback for 0.2.x hosts without the newer projection; the log fold
+   * covers hosts that predate both projections.
    */
   sessionStarted(session: AgentSessionLike | undefined): boolean {
     if (!session) return false;
     const projections = this.sessionProjections();
+
+    // Read the new state first. `stateOf` exposes the raw
+    // 'unrecorded' | 'recorded' | 'started'; `snapshot`/`getProjections`
+    // expose the wire boolean view. Support both so this also works on a
+    // structural test seam that only provides snapshot values.
+    let selectable: unknown;
+    try {
+      selectable = projections?.stateOf?.(session, "agentPresetSelectable");
+    } catch {
+      // fall through to snapshot values / the old projection
+    }
+    if (selectable === undefined) {
+      try {
+        const snap =
+          projections?.getProjections?.(session, ["agentPresetSelectable"])
+          ?? projections?.snapshot(session, ["agentPresetSelectable"]);
+        selectable = snap?.values?.["agentPresetSelectable"];
+      } catch {
+        // fall through to the turnBoundary projection / log fold
+      }
+    }
+    if (typeof selectable === "string" || typeof selectable === "boolean") {
+      let openTurn = false;
+      try {
+        const boundary = projections?.stateOf?.(session, "turnBoundary") as TurnBoundaryState | undefined;
+        openTurn = boundary?.openTurnStartSeq != null;
+      } catch {
+        // No turnBoundary projection: agentPresetSelectable is enough.
+      }
+      return openTurn || (typeof selectable === "string" ? selectable === "started" : !selectable);
+    }
+
     try {
       const boundary = projections?.stateOf?.(session, "turnBoundary") as TurnBoundaryState | undefined;
       if (boundary && typeof boundary === "object") {
