@@ -335,6 +335,25 @@ const COMMANDS: HelpCommandEntry[] = [
       { line: "/enter 排队", note: "同 queue" },
     ],
   },
+  {
+    id: "team",
+    command: "/team",
+    aliases: [],
+    summary: "智能体团队协作开关",
+    usage: "/team [on | off | toggle | status]（裸 /team 看状态）",
+    // Like `/skill` and `/history`, `subcommands` stays empty so `/help` does
+    // not spend a second padded row on four keywords already in `usage` and
+    // the examples — keeping the listing well under the 2000-char budget.
+    subcommands: [],
+    group: "model",
+    examples: [
+      { line: "/team", note: "当前状态与共享任务数" },
+      { line: "/team on", note: "开启：多智能体共享任务板协作" },
+      { line: "/team off", note: "关闭：停用协作工具，保留已有任务" },
+      { line: "/team toggle", note: "在开启与关闭之间切换" },
+      { line: "/team status", note: "同裸 /team" },
+    ],
+  },
 
   // ── 回复太多？调节奏 ─────────────────────────────────────────────────────
   {

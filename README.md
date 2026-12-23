@@ -38,6 +38,7 @@ dsh plugin --profile desktop list --depth 0    # 查看已装版本
 | `/perm` | `status` / `list` / `switch <名称\|编号>` / `default [名称\|编号]` |
 | `/reasoning` | 查看或切换推理等级 |
 | `/enter`（`/busy`） | 繁忙时 `queue` 排队还是 `steer` 插话 |
+| `/team` | 智能体团队协作开关：`on` 开启 / `off` 关闭 / `toggle` 切换 / `status` 状态（裸 `/team` 看状态），与界面模型菜单开关同步 |
 | `/steps [极简\|简洁\|标准]` | 工作步骤展示：极简=整条任务只发结论，简洁=每轮只发最终回复，标准=过程与回复都发 |
 | `/merge`（`/mg`） | 打字合并开关与状态 |
 | `/media`（`/md`） | 图片/文件合并开关；`at\|path` 切换附件交付措辞 |

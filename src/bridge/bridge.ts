@@ -45,6 +45,7 @@ import type {
   SessionRecord,
   SessionTurn,
   SkillEntry,
+  TeamModeState,
 } from "../dsh/ops.js";
 import type { Agent, AgentSessionLike, AskUserQuestionAnswer, AskUserQuestionItem } from "../dsh/types.js";
 import {
@@ -106,6 +107,7 @@ import {
   parseStatusCommand,
   parseStopCommand,
   parseWorkspaceCommand,
+  parseTeamCommand,
   LIST_DEFAULT,
   LOCAL_COMMAND_NAMES,
   type AtCommand,
@@ -124,6 +126,7 @@ import {
   type ReasoningCommand,
   type SessionCommand,
   type SkillCommand,
+  type TeamCommand,
   type WorkspaceCommand,
   type WorkStepsCommand,
 } from "./slash.js";
@@ -2296,6 +2299,12 @@ export class WeChatDSHBridge {
       const reasoningCmd = parseReasoningCommand(text);
       if (reasoningCmd) {
         await this.handleReasoningCommand(userId, reasoningCmd);
+        return;
+      }
+
+      const teamCmd = parseTeamCommand(text);
+      if (teamCmd) {
+        await this.handleTeamCommand(userId, teamCmd);
         return;
       }
 
@@ -7116,6 +7125,122 @@ export class WeChatDSHBridge {
       return spec.sandbox === "danger-full-access" || spec.approval === "never";
     } catch {
       return true;
+    }
+  }
+
+  // ─── Agent Teams（智能体团队协作） ───
+
+  /**
+   * `/team` — view or switch 智能体团队协作 on the bound session's root tree.
+   * Goes through `ctx.agentTeams.setEnabled` (the exact host service the GUI
+   * model-menu switch calls), so the selection is durable in `team/mode` and
+   * immediately reflected in the GUI and in the tree's task tools.
+   *
+   * Replies join paragraphs with `\n\n`, never a single `\n` — WeChat renders
+   * a bubble as markdown and treats a soft line break as a space.
+   */
+  private async handleTeamCommand(userId: string, cmd: TeamCommand): Promise<void> {
+    const user = this.ensureBoundUser(userId);
+    if (!this.ops.agentTeams()) {
+      await this.sendReply(
+        userId,
+        "⚠️ 当前部署未启用智能体团队协作（宿主未挂载 agentTeams 服务）。请确认 DSH 已包含 Agent Teams 插件。",
+      );
+      return;
+    }
+
+    // Resume a bound-but-unloaded session (after a DSH restart) so the command
+    // reads and writes the real durable selection instead of telling the user
+    // to send a chat message (which would run a turn under the old setting).
+    // Never mint a new session here, and never replace a failed binding.
+    let agent = this.agents.get(user);
+    if (!agent && user.sessionId) {
+      agent = (await this.agents.ensure(user)).agent;
+      if (this.interactionStopped) return;
+    }
+    if (!agent) {
+      await this.sendReply(
+        userId,
+        [
+          `⚠️ ${user.sessionId ? "当前绑定的会话暂时无法加载。" : "当前还没有绑定的会话。"}`,
+          "先发一条消息或 /s new 创建会话，再用 /team on|off|toggle 开关智能体团队协作。",
+        ].join("\n\n"),
+      );
+      return;
+    }
+
+    const boardLine = (st: TeamModeState): string | undefined =>
+      st.taskTotal === undefined
+        ? undefined
+        : `• 共享任务: 共 ${st.taskTotal} 个（${st.taskOpen ?? 0} 个未完成）`;
+
+    const statusBlock = (st: TeamModeState): string => {
+      const lines = [`🤝 智能体团队协作：${st.enabled ? "已开启" : "已关闭"}`];
+      const board = boardLine(st);
+      if (board) lines.push(board);
+      lines.push("• 作用范围: 当前根会话及其全部子智能体（与 GUI 模型菜单「智能体团队协作」开关同步）");
+      if (st.failure) {
+        lines.push(`• ⚠️ 共享任务记录异常: ${maskSecrets(st.failure)}（不影响开关本身）`);
+      }
+      lines.push("开关命令: /team on 开启 · /team off 关闭 · /team toggle 切换");
+      return lines.join("\n\n");
+    };
+
+    if (cmd.mode === "status") {
+      await this.sendReply(userId, statusBlock(this.ops.teamState(agent)));
+      return;
+    }
+
+    const current = this.ops.teamState(agent).enabled;
+    const next = cmd.mode === "toggle" ? !current : cmd.mode === "on";
+    const outcome = await this.ops.setTeamMode(agent, next);
+    switch (outcome.kind) {
+      case "unsupported":
+        await this.sendReply(userId, "⚠️ 当前部署不支持切换智能体团队协作（agentTeams 服务不可用）。");
+        return;
+      case "lead-required":
+        await this.sendReply(
+          userId,
+          [
+            "⚠️ 智能体团队协作只能从根会话修改，当前绑定的是子会话（未切换）。",
+            "先用 /s list 和 /s switch 切到根会话，再发 /team。",
+          ].join("\n\n"),
+        );
+        return;
+      case "error":
+        await this.sendReply(
+          userId,
+          [
+            `⚠️ 无法确认智能体团队协作设置已保存，请重试：${maskSecrets(outcome.message)}`,
+            "可发 /team 查看当前实际状态。",
+          ].join("\n\n"),
+        );
+        return;
+      case "ok": {
+        const st = outcome.state;
+        this.audit.record({
+          event: "team-mode-set",
+          user: maskUserId(userId),
+          enabled: st.enabled,
+          changed: outcome.changed,
+        });
+        const lines: string[] = [];
+        if (!outcome.changed) {
+          lines.push(`ℹ️ 智能体团队协作已经是${st.enabled ? "开启" : "关闭"}状态，未做更改。`);
+        } else if (st.enabled) {
+          lines.push("✅ 已开启智能体团队协作");
+          lines.push("通过共享任务板协调多个智能体的分工与进度；复杂任务表现更佳，token 开销也相应更高。");
+        } else {
+          lines.push("✅ 已关闭智能体团队协作");
+          lines.push("共享任务工具和团队协调指令已停用；已创建的子智能体不会被停止，已有共享任务保留。");
+          lines.push("提示：对话中途关闭可能影响缓存复用、增加后续 token 开销。");
+        }
+        const board = boardLine(st);
+        if (board) lines.push(board);
+        lines.push("已保存到当前根会话（立即生效，重启后保持）。");
+        await this.sendReply(userId, lines.join("\n\n"));
+        return;
+      }
     }
   }
 

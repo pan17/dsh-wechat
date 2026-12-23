@@ -637,6 +637,7 @@ function recognizesLocalCommand(text: string): boolean {
     parseModelCommand(text) !== null ||
     parsePermCommand(text) !== null ||
     parseReasoningCommand(text) !== null ||
+    parseTeamCommand(text) !== null ||
     parseEnterCommand(text) !== null ||
     parseHistoryCommand(text) !== null ||
     parseForkCommand(text) !== null ||
@@ -794,6 +795,15 @@ export type ReasoningCommand =
   | { kind: "list" }
   | { kind: "switch"; target: string }
   | { kind: "clear" };
+
+/**
+ * `/team` — 智能体团队协作（Agent Teams）开关.
+ *
+ * DSH retired the native `/team on` / `/team off` commands in 0.2.1-rc.3 in
+ * favour of `ctx.agentTeams.setEnabled(rootAgent, enabled)` (the model menu
+ * switch). Bare `/team` reports status like `/merge` and `/surface`.
+ */
+export type TeamCommand = { kind: "team"; mode: "on" | "off" | "toggle" | "status" };
 
 /** Busy-time delivery behavior switch (`/enter`), shared with the DSH setting. */
 export type EnterCommand =
@@ -1101,6 +1111,22 @@ export function parseReasoningCommand(text: string): ReasoningCommand | null {
       if (!rest) return null;
       return { kind: "switch", target: rest };
   }
+}
+
+/**
+ * Parse `/team`:
+ *   (bare) | status | on | off | toggle
+ *
+ * Same lowercase-English switch spelling as `/merge` and `/surface`. Anything
+ * else returns `null` so the mistyped-command rule answers with usage instead
+ * of forwarding a broken switch attempt to the agent.
+ */
+export function parseTeamCommand(text: string): TeamCommand | null {
+  const trimmed = text.trim().toLowerCase();
+  if (trimmed === "/team") return { kind: "team", mode: "status" };
+  const m = trimmed.match(/^\/team\s+(on|off|toggle|status)\s*$/);
+  if (!m) return null;
+  return { kind: "team", mode: m[1] as TeamCommand["mode"] };
 }
 
 /**
@@ -1630,6 +1656,7 @@ export function isBypassSlashCommand(text: string): boolean {
     parseModelCommand(text) !== null ||
     parsePermCommand(text) !== null ||
     parseReasoningCommand(text) !== null ||
+    parseTeamCommand(text) !== null ||
     parseEnterCommand(text) !== null ||
     parseNotifyCommand(text) !== null ||
     parseHistoryCommand(text) !== null ||
@@ -1687,6 +1714,7 @@ export const LOCAL_COMMAND_NAMES: ReadonlySet<string> = new Set([
   "perm",
   "permission",
   "reasoning",
+  "team",
   "enter",
   "busy",
   "steps",
@@ -1965,6 +1993,7 @@ const PROJECTION_GROUP: Record<string, ProjectionGroup> = {
   plan: "mode",
   goal: "mode",
   subagent: "mode",
+  agentTeam: "mode",
   todos: "mode",
   // Usage / stats — numeric snapshots the user tracks
   contextPressure: "usage",
@@ -2036,6 +2065,16 @@ function renderSubagentProjection(v: unknown): string | undefined {
   const status = str(v.status) ?? "active";
   const count = Array.isArray(v.children) ? v.children.length : num(v.count);
   return count !== undefined ? `${status} · ${count} 个子任务` : `${status}`;
+}
+
+function renderAgentTeamProjection(v: unknown): string | undefined {
+  if (!isObj(v)) return undefined;
+  const enabled = bool(v.enabled);
+  if (enabled === undefined) return undefined;
+  const label = enabled ? "on" : "off";
+  if (!Array.isArray(v.tasks) || v.tasks.length === 0) return label;
+  const open = v.tasks.filter((t) => !isObj(t) || str(t.status) !== "completed").length;
+  return `${label} · ${v.tasks.length} 个共享任务（${open} 未完成）`;
 }
 
 function renderTodosProjection(v: unknown): string | undefined {
@@ -2173,6 +2212,7 @@ const PROJECTION_RENDERERS: Record<string, (v: unknown) => string | undefined> =
   plan: renderPlanProjection,
   goal: renderGoalProjection,
   subagent: renderSubagentProjection,
+  agentTeam: renderAgentTeamProjection,
   todos: renderTodosProjection,
   contextPressure: renderContextPressureProjection,
   contextBreakdown: renderContextBreakdownProjection,

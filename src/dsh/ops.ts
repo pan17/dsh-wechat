@@ -368,6 +368,42 @@ export interface PermissionPresetsService {
 }
 
 /**
+ * Minimal structural surface of `ctx.agentTeams` (`@deepseek-ai/dsh-agent-team`).
+ * `setEnabled` takes the exact live ROOT `Agent` (the Typert `agentId` wire codec
+ * only applies to remote callers; host callers pass the Agent instance).
+ */
+export interface AgentTeamsService {
+  isEnabled(caller: Agent): boolean;
+  setEnabled(agent: Agent, enabled: boolean, signal?: AbortSignal): Promise<void>;
+}
+
+/** Subset of `ctx.subagents` used to find the root owning a Team selection. */
+export interface SubagentsRootService {
+  rootOf(caller: Agent): Agent;
+}
+
+/** Current Team mode of a session's subagent tree, plus optional board summary. */
+export interface TeamModeState {
+  enabled: boolean;
+  /** Root session id whose Team selection this is. */
+  rootSessionId?: string;
+  /** Non-deleted shared tasks on the board (from the `agentTeam` projection). */
+  taskTotal?: number;
+  /** Shared tasks not yet `completed`. */
+  taskOpen?: number;
+  /** Projection failure text, when the task board projection is degraded. */
+  failure?: string;
+}
+
+export type TeamSetOutcome =
+  | { kind: "ok"; changed: boolean; state: TeamModeState }
+  /** `agentTeams` service (or its methods) is not mounted in this profile. */
+  | { kind: "unsupported" }
+  /** Host refused a descendant session (`TEAM_LEAD_REQUIRED`). */
+  | { kind: "lead-required" }
+  | { kind: "error"; message: string };
+
+/**
  * Minimal structural surface of the `commands` service (dsh-commands).
  * Only the `execute` entry is needed — the bridge mirrors the GUI's
  * command palette by dispatching each recognized slash command through
@@ -1536,6 +1572,126 @@ export class DshOps {
   /** The deployment default permission preset for new sessions (settings-first). */
   permissionDefault(): string | undefined {
     return this.permissionPresets()?.defaultPreset;
+  }
+
+  // ─── Agent Teams（智能体团队协作） ───
+
+  /**
+   * The `ctx.agentTeams` domain service (`@deepseek-ai/dsh-agent-team`), or
+   * `undefined` when this profile does not compose it (or mounts a build
+   * without `isEnabled` / `setEnabled`).
+   */
+  agentTeams(): AgentTeamsService | undefined {
+    const service = this.get<AgentTeamsService>("agentTeams");
+    if (!service || typeof service.isEnabled !== "function" || typeof service.setEnabled !== "function") {
+      return undefined;
+    }
+    return service;
+  }
+
+  /**
+   * Resolve the live root Agent of the caller's subagent tree. Team mode is
+   * shared by the whole tree and `setEnabled` throws `TEAM_LEAD_REQUIRED`
+   * unless given that exact root object.
+   */
+  teamRootAgent(agent: Agent): Agent {
+    const subagents = this.get<SubagentsRootService>("subagents");
+    if (subagents && typeof subagents.rootOf === "function") {
+      try {
+        const root = subagents.rootOf(agent);
+        if (root) return root;
+      } catch {
+        // Fall back to the bound agent; setEnabled surfaces lead-required.
+      }
+    }
+    return agent;
+  }
+
+  /** Read the current Team switch and (best-effort) shared-task counts. */
+  teamState(agent: Agent): TeamModeState {
+    const root = this.teamRootAgent(agent);
+    let taskTotal: number | undefined;
+    let taskOpen: number | undefined;
+    let failure: string | undefined;
+    let viewEnabled: boolean | undefined;
+    try {
+      const projections = this.sessionProjections();
+      const session = root.session as AgentSessionLike | undefined;
+      if (projections && session) {
+        const snap =
+          projections.getProjections?.(session, ["agentTeam"])
+          ?? projections.snapshot(session, ["agentTeam"]);
+        const view = snap?.values?.["agentTeam"];
+        if (view && typeof view === "object") {
+          const v = view as { enabled?: unknown; tasks?: unknown; failure?: unknown };
+          if (typeof v.enabled === "boolean") viewEnabled = v.enabled;
+          if (Array.isArray(v.tasks)) {
+            taskTotal = v.tasks.length;
+            taskOpen = v.tasks.filter(
+              (t) =>
+                !t || typeof t !== "object" || (t as { status?: unknown }).status !== "completed",
+            ).length;
+          }
+          if (typeof v.failure === "string" && v.failure.trim()) failure = v.failure;
+        }
+      }
+    } catch {
+      // Task counts are decorative; `isEnabled` below is authoritative.
+    }
+    let enabled = viewEnabled ?? false;
+    const service = this.agentTeams();
+    if (service) {
+      try {
+        enabled = service.isEnabled(root) === true;
+      } catch {
+        // Keep the projection view (or false) when live read fails.
+      }
+    }
+    return {
+      enabled,
+      ...(typeof root.id === "string" ? { rootSessionId: root.id } : {}),
+      ...(taskTotal !== undefined ? { taskTotal } : {}),
+      ...(taskOpen !== undefined ? { taskOpen } : {}),
+      ...(failure !== undefined ? { failure } : {}),
+    };
+  }
+
+  /**
+   * Switch Team mode on the root Session through `ctx.agentTeams.setEnabled`
+   * — the exact call the GUI model-menu switch makes. The host appends the
+   * durable `team/mode` event and flushes it, so the choice survives resume
+   * and shows up in the GUI immediately. Existing children and tasks are
+   * deliberately left untouched (host semantics).
+   */
+  async setTeamMode(agent: Agent, enabled: boolean): Promise<TeamSetOutcome> {
+    const service = this.agentTeams();
+    if (!service) return { kind: "unsupported" };
+    const root = this.teamRootAgent(agent);
+    let before: boolean | undefined;
+    try {
+      before = service.isEnabled(root);
+    } catch {
+      before = undefined;
+    }
+    try {
+      await service.setEnabled(root, enabled);
+      let after = enabled;
+      try {
+        after = service.isEnabled(root) === true;
+      } catch {
+        // `setEnabled` resolved (flushed); trust the requested target.
+      }
+      return {
+        kind: "ok",
+        changed: before === undefined ? true : before !== after,
+        state: this.teamState(root),
+      };
+    } catch (err) {
+      if ((err as { code?: unknown } | undefined)?.code === "TEAM_LEAD_REQUIRED") {
+        return { kind: "lead-required" };
+      }
+      return { kind: "error", message: err instanceof Error ? err.message : String(err) };
+    }
   }
 
   // ─── Commands ───

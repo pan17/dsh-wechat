@@ -5,6 +5,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- **新增 `/team` 指令开关智能体团队协作（Agent Teams）。** DSH 自 0.2.1-rc.3 移除原生 `/team on|off` 后，微信端无法再用命令切换模型菜单里的「智能体团队协作」。现在 `/team on` / `off` / `toggle` / `status`（裸 `/team` 同 `status`）直接调用宿主的 `ctx.agentTeams.setEnabled` 写入持久 `team/mode` 并保存，与 GUI 模型菜单开关实时同步、重启后保持；只作用于当前根会话及其子智能体树，关闭不会停止已有子智能体或删除已有任务。`/status` 的 `[模式]` 段同时显示 `agentTeam` 开关与共享任务计数。
+
 ## [0.17.3] - 2026-12-23
 
 ### Fixed
@@ -1045,4 +1049,3 @@
 - 断点续传：`sync-buf` 与会话映射持久化，重启后自动恢复
 - Preset/权限/模型默认值与 GUI 设置页同源同步（DSH 设置文档）
 - 微信 10 条/轮发送限制：自动缓存 + `/next` 继续，第 8 条起提醒
-
