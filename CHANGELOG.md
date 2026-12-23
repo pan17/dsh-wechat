@@ -5,6 +5,8 @@
 
 ## [Unreleased]
 
+## [0.17.3] - 2026-12-23
+
 ### Fixed
 
 - **DSH 0.3 的旧会话不再因残留的推理强度覆盖而整轮报错（[#28](https://github.com/pan17/dsh-wechat/issues/28)）。** 0.3 的部署可能没有 `sessionController`，但 loop 仍会在步骤准备时按 `agent.model.select` 的记录固定 provider/model/推理强度；此时 `agent/request` 里再改任何一项都会被拒绝。现在“宿主是否固定本步选择”统一按 `agent.model.select` 是否存在判断（不再看 `sessionController.selectModel`）：残留的内存覆盖会被丢弃并原样放行请求；`/reasoning`、`/model switch` 在拿不到 `sessionController` 时直接调 `agent.model.select()` 记录 durable `model/selection`；恢复/复用 Agent 及 session 销毁时也会清掉对应的旧覆盖。
