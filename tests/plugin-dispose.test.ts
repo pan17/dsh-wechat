@@ -90,8 +90,8 @@ describe("A5: the settings panel registration is parked too", () => {
   it("wraps slots.inject in ctx.effect and keeps the panel definition", () => {
     expect(client).toContain("ctx.effect(register)");
     expect(client).toContain('ctx.slots.inject("settings.section"');
-    expect(client).toContain('id: "wechat"');
-    expect(client).toContain('label: "WeChat"');
+    expect(client).toContain('id: "dsh-wechat"');
+    expect(client).toContain('label: "WeChat (dsh-wechat)"');
   });
 
   it("falls back to the bare call when the kernel has no ctx.effect", () => {
@@ -133,6 +133,8 @@ describe("A5: the settings panel registration is parked too", () => {
                 run();
               },
               register: (definition: Record<string, unknown>) => {
+                // Another WeChat integration already owns this generic settings id.
+                expect(definition.id).not.toBe("wechat");
                 registered.push(definition);
               },
             },
@@ -148,7 +150,7 @@ describe("A5: the settings panel registration is parked too", () => {
     expect(injectKey).toBe("settings.section");
     expect(effectCalls).toBe(1);
     expect(registered).toEqual([
-      { name: "settings.section", id: "wechat", order: 40, label: "WeChat" },
+      { name: "settings.section", id: "dsh-wechat", order: 40, label: "WeChat (dsh-wechat)" },
     ]);
   });
 });

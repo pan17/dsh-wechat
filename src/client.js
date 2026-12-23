@@ -1458,9 +1458,9 @@ window.__ModuleLoader__.load({
 			// client kernel that predates it.
 			const register = () => ctx.slots.inject("settings.section", () => ctx.slots.register({
 				name: "settings.section",
-				id: "wechat",
+				id: "dsh-wechat",
 				order: 40,
-				label: "WeChat",
+				label: "WeChat (dsh-wechat)",
 			}, WechatSection));
 			if (ctx.effect) ctx.effect(register);
 			else register();
