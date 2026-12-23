@@ -263,6 +263,40 @@ describe("agentSetup follows the live host selection", () => {
     });
   });
 
+  it("never rewrites the request when agent.model exists but sessionController is absent (DSH 0.3)", async () => {
+    const listeners: Record<string, (...args: unknown[]) => unknown> = {};
+    const ctx = {
+      get: (name: string) =>
+        name === "agentDefaultModel"
+          ? {
+              currentSelection: () => ({
+                provider: "magpie",
+                model: "auto/deepseek-v4.1-flash",
+              }),
+            }
+          : undefined,
+      on: (event: string, listener: (...args: unknown[]) => unknown) => {
+        listeners[event] = listener;
+        return () => {};
+      },
+    };
+    const agent = makeAgent(
+      { provider: "magpie", model: "auto/deepseek-v4.1-flash", reasoningEffort: "high" },
+      {
+        current: () => ({ provider: "magpie", model: "auto/deepseek-v4.1-flash" }),
+        select: () => {},
+      },
+    );
+
+    await agentSetup(ctx, agent as never);
+
+    // The loop still fixes the step from `agent.model.select`; a request
+    // listener would propose the logged "high" after an adapter-default step
+    // preparation, which DSH 0.3 rejects (issue #28).
+    expect(listeners["agent/request"]).toBeUndefined();
+    expect(typeof listeners["system-prompt/assemble"]).toBe("function");
+  });
+
   it("keeps the legacy request rewrite on a host without a session controller", async () => {
     const listeners: Record<string, (...args: unknown[]) => unknown> = {};
     const ctx = {

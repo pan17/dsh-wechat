@@ -101,7 +101,10 @@ export function apply(ctx: unknown, rawConfig: PluginConfig = {}): () => Promise
   });
   context.on("session/disposed", (session) => {
     const sessionId = sessionIdFrom(session);
-    if (sessionId) bridge.clearSessionOutput(sessionId);
+    if (sessionId) {
+      bridge.clearSessionOutput(sessionId);
+      bridge.clearModelOverride(sessionId);
+    }
   });
 
   // ─── Agent idleness → 极简模式 (per-task hold) quiescence ───
@@ -129,11 +132,12 @@ export function apply(ctx: unknown, rawConfig: PluginConfig = {}): () => Promise
   // request by rewriting the frozen call config (same cooperative pattern
   // as dsh-agent's installModelSelection: await next(), then replace). ───
   context.on("agent/request", async (payload, next) => {
-    const agentId = (payload as { agent?: { id?: string } })?.agent?.id;
+    const agent = (payload as { agent?: { id?: string; model?: { select?: unknown } } })?.agent;
+    const agentId = agent?.id;
     const nextFn = next as () => Promise<unknown>;
     const config = await nextFn();
     if (!agentId || !bridge.userForAgent(agentId)) return config;
-    return bridge.applyModelOverride(config as { provider: string; model: string }, agentId);
+    return bridge.applyModelOverride(config as { provider: string; model: string }, agentId, agent);
   });
 
   // ─── send_wechat tool: agent-initiated push to the bound user ───

@@ -61,15 +61,21 @@ function makeBridge(opts: {
   savedSelections?: Array<{ provider: string; model: string; reasoningEffort?: string }>;
   /** Extra Host services mounted for one test (e.g. sessionController). */
   extraServices?: Record<string, unknown>;
+  /** DSH 0.2.2+ Agent model accessor; its presence marks a host-fixed selection. */
+  agentModel?: { current(): unknown; select(selection: unknown): void };
 }) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wx-mreason-"));
 
   const savedSelections = opts.savedSelections ?? [];
+  const agent = {
+    ...mockAgent,
+    ...(opts.agentModel ? { model: opts.agentModel } : {}),
+  };
   const agentsService = {
-    create: async () => mockAgent,
-    resume: async () => mockAgent,
-    get: (id: string) => (id === "wx-s1" ? mockAgent : undefined),
-    list: () => [mockAgent],
+    create: async () => ({ agent }),
+    resume: async () => ({ agent }),
+    get: (id: string) => (id === "wx-s1" ? agent : undefined),
+    list: () => [agent],
   };
   const llmService = {
     listProviders: () => [
@@ -146,7 +152,7 @@ function makeBridge(opts: {
   const user = stateStore.ensureUser("u1", dir);
   stateStore.update("u1", { sessionId: "wx-s1" });
   user.sessionId = "wx-s1";
-  return { bridge, dir, savedSelections };
+  return { bridge, dir, savedSelections, agent, user };
 }
 
 const mockAgent = {
@@ -524,5 +530,149 @@ describe("host-owned model selection (GUI sync)", () => {
       agent,
     );
     expect(resolved).toEqual({ provider: "openai", model: "gpt-4", reasoningEffort: "high" });
+  });
+});
+
+describe("issue #28: stale reasoning override on a host-fixed selection (DSH 0.3)", () => {
+  /** A 0.2.2+ Agent: its `model.select` is the capability marker. */
+  function hostFixedModel(select = vi.fn()) {
+    return {
+      current: () => ({ provider: "deepseek", model: "deepseek-chat" }),
+      select,
+    };
+  }
+
+  it("drops a stale override and returns the fixed config untouched", () => {
+    const select = vi.fn();
+    const { bridge, agent } = makeBridge({
+      reasoning: EFFORTS_DS_CHAT,
+      agentModel: hostFixedModel(select),
+    });
+    (bridge as unknown as { modelOverrides: Map<string, unknown> }).modelOverrides.set("wx-s1", {
+      provider: "deepseek",
+      model: "deepseek-chat",
+      reasoningEffort: "high",
+    });
+
+    const out = (bridge as unknown as {
+      applyModelOverride(
+        c: { provider: string; model: string; reasoningEffort?: string },
+        id: string,
+        agent: unknown,
+      ): { provider: string; model: string; reasoningEffort?: string };
+    }).applyModelOverride(
+      { provider: "deepseek", model: "deepseek-chat" },
+      "wx-s1",
+      agent,
+    );
+
+    // DSH 0.3 fixed the step at adapter default: proposing "high" here is
+    // exactly the fatal mismatch reported in the issue.
+    expect(out).toEqual({ provider: "deepseek", model: "deepseek-chat" });
+    expect(
+      (bridge as unknown as { modelOverrides: Map<string, unknown> }).modelOverrides.has("wx-s1"),
+    ).toBe(false);
+    expect(select).not.toHaveBeenCalled();
+  });
+
+  it("/reasoning switch records agent.model.select when sessionController is absent", async () => {
+    const select = vi.fn();
+    const { bridge, savedSelections } = makeBridge({
+      reasoning: EFFORTS_DS_CHAT,
+      agentModel: hostFixedModel(select),
+    });
+
+    await (bridge as unknown as {
+      handleReasoningCommand(u: string, c: unknown): Promise<void>;
+    }).handleReasoningCommand("u1", { kind: "switch", target: "high" });
+
+    expect(select).toHaveBeenCalledWith({
+      provider: "deepseek",
+      model: "deepseek-chat",
+      reasoningEffort: "high",
+    });
+    expect(
+      (bridge as unknown as { modelOverrides: Map<string, unknown> }).modelOverrides.has("wx-s1"),
+    ).toBe(false);
+    expect(savedSelections).toEqual([
+      { provider: "deepseek", model: "deepseek-chat", reasoningEffort: "high" },
+    ]);
+    expect(lastText()).toContain("已同步到 GUI");
+  });
+
+  it("/reasoning clear records the selection without an effort", async () => {
+    const select = vi.fn();
+    const { bridge } = makeBridge({
+      reasoning: EFFORTS_DS_CHAT,
+      agentModel: hostFixedModel(select),
+    });
+
+    await (bridge as unknown as {
+      handleReasoningCommand(u: string, c: unknown): Promise<void>;
+    }).handleReasoningCommand("u1", { kind: "clear" });
+
+    expect(select).toHaveBeenCalledWith({ provider: "deepseek", model: "deepseek-chat" });
+    expect(
+      (bridge as unknown as { modelOverrides: Map<string, unknown> }).modelOverrides.has("wx-s1"),
+    ).toBe(false);
+  });
+
+  it("/model switch records agent.model.select when sessionController is absent", async () => {
+    const select = vi.fn();
+    const { bridge } = makeBridge({
+      reasoning: EFFORTS_DS_CHAT,
+      agentModel: hostFixedModel(select),
+    });
+
+    await (bridge as unknown as {
+      handleModelCommand(u: string, c: unknown): Promise<void>;
+    }).handleModelCommand("u1", { kind: "switch", target: "openai/gpt-4" });
+
+    expect(select).toHaveBeenCalledWith({ provider: "openai", model: "gpt-4" });
+    expect(
+      (bridge as unknown as { modelOverrides: Map<string, unknown> }).modelOverrides.has("wx-s1"),
+    ).toBe(false);
+    expect(lastText()).toContain("已同步到 GUI");
+  });
+
+  it("a stale override no longer masks the durable selection in /status resolution", () => {
+    const { bridge, agent, user } = makeBridge({
+      reasoning: EFFORTS_DS_CHAT,
+      agentModel: hostFixedModel(),
+    });
+    (bridge as unknown as { modelOverrides: Map<string, unknown> }).modelOverrides.set("wx-s1", {
+      provider: "deepseek",
+      model: "deepseek-chat",
+      reasoningEffort: "high",
+    });
+
+    const resolved = (bridge as unknown as {
+      resolveEffectiveModel(
+        u: unknown,
+        a: unknown,
+      ): { provider?: string; model?: string; reasoningEffort?: string } | undefined;
+    }).resolveEffectiveModel(user, agent);
+
+    expect(resolved).toEqual({ provider: "deepseek", model: "deepseek-chat" });
+  });
+
+  it("reusing a host-fixed Agent drops its stale override", async () => {
+    const { bridge, user } = makeBridge({
+      reasoning: EFFORTS_DS_CHAT,
+      agentModel: hostFixedModel(),
+    });
+    (bridge as unknown as { modelOverrides: Map<string, unknown> }).modelOverrides.set("wx-s1", {
+      provider: "deepseek",
+      model: "deepseek-chat",
+      reasoningEffort: "high",
+    });
+
+    await (bridge as unknown as {
+      agents: { ensure(u: unknown): Promise<{ agent: unknown }> };
+    }).agents.ensure(user);
+
+    expect(
+      (bridge as unknown as { modelOverrides: Map<string, unknown> }).modelOverrides.has("wx-s1"),
+    ).toBe(false);
   });
 });

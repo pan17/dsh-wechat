@@ -385,7 +385,8 @@ bash scripts/ci-local.sh    # Linux / macOS / Windows 的 WSL 里都可用
 
 - **0.2.2+（有 `agent.model`）：不在 `agent/request` 里改路由。** `agentSetup` 补写一条 `model/selection`，并只把选择写进 `system-prompt/assemble` 的 `{{model}}` 变量；路由由宿主按同一条投影决定，改写会被上面那条校验拒绝。
 - **0.2.1（有 `sessionController`、无 `agent.model`）：仍然由瀑布补路由。** 该宿主没有 durable 选择访问器，`prepareRequest` 的空路由检查在瀑布**之后**，所以 `agent/request` 是唯一可用的门。删掉它（0.16.1 干过）会让微信新建会话全部报 `has no provider/model ... supply both via the agent/request waterfall`（issue #19）。取值顺序是实时 `modelSelection` 投影 → 请求头 → 部署默认。
-- **没有 `sessionController` 的老宿主** 同样走瀑布补路由，只是取值为 setup 时的冻结快照；`applyModelOverride` 在这些分支之外仍负责 `/model switch` 的兜底。
+- **没有 `sessionController`、也没有 `agent.model` 的老宿主** 同样走瀑布补路由，只是取值为 setup 时的冻结快照；`applyModelOverride` 在这些分支之外仍负责 `/model switch` 的兜底。
+- **有 `agent.model`、但没有 `sessionController` 的 0.3 部署** 仍按 0.2.2+ 处理：不注册 `agent/request` 监听器，`/reasoning`、`/model switch` 直接调 `agent.model.select()` 记录 `model/selection`（再保存默认），不写内存覆盖。`hostOwnsModelSelection()` 只说明控制器可用，不能拿来判断“本步选择是否已被固定”。
 
 - **建会话时补路由（0.2.2+）。** `AgentStore.ensure` 调 `agents.create` 只传 `sessionId`/`meta`/`setup`，不带 `AgentOptions.provider/model`，微信新建的空会话因此没有任何选择。`agentSetup` 在 `agent.model` 存在且 `current()` 为空时补写一条 `model/selection`，取值顺序是「已有取值不动 → 会话最后一次请求头 → 部署默认」，与 GUI 新建会话写入的是同一条 durable 记录（模型选择器同步可见）。恢复路径走同一个 `setup`，所以旧版本建的空会话重启后会自动补上，不必重开。
 

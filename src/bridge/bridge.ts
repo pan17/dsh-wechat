@@ -838,7 +838,7 @@ export class WeChatDSHBridge {
     this.migrateWorkStepsFromUsers();
     this.seedAllowlistFromPeer();
     this.restoreOutboundState();
-    this.agents = new AgentStore(ctx);
+    this.agents = new AgentStore(ctx, (agent) => this.reconcileModelOverride(agent));
     this.ops = new DshOps(ctx);
     if (commandsCtx) this.commandsCtx = commandsCtx;
   }
@@ -5932,7 +5932,12 @@ export class WeChatDSHBridge {
         if (agent && active?.provider && active.model) {
           const current = active.reasoningEffort;
           const label = current ? effortName(current) : "（模型默认）";
-          const source = this.modelOverrides.has(agent.id) && current ? "（本会话设置）" : "";
+          const source =
+            this.modelOverrides.has(agent.id) &&
+            !this.ops.agentOwnsModelSelection(agent) &&
+            current
+              ? "（本会话设置）"
+              : "";
           lines.push(`• 当前会话: ${active.provider}/${active.model} — ${label}${source}`);
         } else if (!agent) {
           lines.push("• 当前会话: （未绑定会话）");
@@ -5976,18 +5981,21 @@ export class WeChatDSHBridge {
         let appliedToGui = false;
         let saved: boolean;
         if (agent) {
-          const applied = await this.ops.selectSessionModel(agent.id, selection);
+          const applied = await this.applySessionSelection(agent, selection);
           if (applied.kind === "error") {
             await this.sendReply(userId, `⚠️ 无法切换推理等级: ${applied.message}`);
             return;
           }
           if (applied.kind === "host") {
             // The Host's selectModel already queues the default save.
-            this.modelOverrides.delete(agent.id);
             appliedToGui = true;
             saved = true;
+          } else if (applied.kind === "agent") {
+            // Recorded as a durable model/selection on the Agent; the GUI
+            // reads the same projection, but the default still needs saving.
+            appliedToGui = true;
+            saved = await this.ops.saveDefaultModel(selection);
           } else {
-            this.setModelOverride(agent.id, selection);
             saved = await this.ops.saveDefaultModel(selection);
           }
         } else {
@@ -6008,18 +6016,22 @@ export class WeChatDSHBridge {
         let appliedToGui = false;
         let saved: boolean;
         if (agent) {
-          const applied = await this.ops.selectSessionModel(agent.id, selection);
+          const hadOverride = this.modelOverrides.has(agent.id);
+          const applied = await this.applySessionSelection(agent, selection);
           if (applied.kind === "error") {
             await this.sendReply(userId, `⚠️ 无法恢复推理等级: ${applied.message}`);
             return;
           }
           if (applied.kind === "host") {
-            this.modelOverrides.delete(agent.id);
             appliedToGui = true;
             saved = true;
+          } else if (applied.kind === "agent") {
+            appliedToGui = true;
+            saved = await this.ops.saveDefaultModel(selection);
           } else {
-            const override = this.modelOverrides.get(agent.id);
-            if (override) this.setModelOverride(agent.id, selection);
+            // `/reasoning clear` only updates an existing legacy override —
+            // it must not pin a session that had none.
+            if (!hadOverride) this.modelOverrides.delete(agent.id);
             saved = await this.ops.saveDefaultModel(selection);
           }
         } else {
@@ -6861,7 +6873,7 @@ export class WeChatDSHBridge {
         let appliedToGui = false;
         let saved: boolean;
         if (agent) {
-          const applied = await this.ops.selectSessionModel(agent.id, selection);
+          const applied = await this.applySessionSelection(agent, selection);
           if (applied.kind === "error") {
             await this.sendReply(userId, `⚠️ 无法切换模型: ${applied.message}`);
             return;
@@ -6869,11 +6881,14 @@ export class WeChatDSHBridge {
           if (applied.kind === "host") {
             // The Host's selectModel already queues the default save; keep
             // one writer so the profile is not rewritten twice per switch.
-            this.modelOverrides.delete(agent.id);
             appliedToGui = true;
             saved = true;
+          } else if (applied.kind === "agent") {
+            // Durable model/selection recorded on the Agent; the GUI reads
+            // the same projection, but the default still needs saving.
+            appliedToGui = true;
+            saved = await this.ops.saveDefaultModel(selection);
           } else {
-            this.setModelOverride(agent.id, selection);
             saved = await this.ops.saveDefaultModel(selection);
           }
         } else {
@@ -7118,19 +7133,22 @@ export class WeChatDSHBridge {
    * `/status` via `resolveEffectiveModel`) reads the effort straight off
    * the override.
    *
-   * DSH 0.2.2 makes this merge fatal, so it is skipped whenever the Host owns
-   * the selection: the Host captures the step's provider/model/effort before
-   * this waterfall and throws if a listener returns anything else. A leftover
-   * override (recorded before `sessionController` mounted) is dropped instead
-   * of applied, so the durable `model/selection` the GUI shows always wins.
+   * DSH 0.2.2 makes this merge fatal, so it is skipped whenever the Host fixes
+   * the step selection: the Host captures the step's provider/model/effort
+   * before this waterfall and throws if a listener returns anything else. A
+   * leftover override is dropped instead of applied, so the durable
+   * `model/selection` the GUI shows always wins. `agent.model.select` — not
+   * `sessionController.selectModel` — is the capability marker: a DSH 0.3
+   * deployment may compose no controller while its loop still fixes the step.
    */
   applyModelOverride(
     config: { provider: string; model: string; reasoningEffort?: string },
     agentId: string,
+    agent?: unknown,
   ): { provider: string; model: string; reasoningEffort?: string } {
     const override = this.modelOverrides.get(agentId);
     if (!override) return config;
-    if (this.ops.hostOwnsModelSelection()) {
+    if (this.ops.hostOwnsModelSelection() || this.ops.agentOwnsModelSelection(agent)) {
       this.modelOverrides.delete(agentId);
       return config;
     }
@@ -7159,6 +7177,65 @@ export class WeChatDSHBridge {
     // is exactly what DSH 0.2.2 refuses to accept in `agent/request`.
     if (this.ops.hostOwnsModelSelection()) return;
     this.boundedSet(this.modelOverrides, agentId, override, MODEL_OVERRIDE_MAX_SESSIONS, "modelOverrides");
+  }
+
+  /**
+   * Apply one session's model selection before step preparation, choosing the
+   * strongest door this host actually has:
+   *
+   *  1. `sessionController.selectModel` — the GUI's own Remote (records the
+   *     durable `model/selection` and queues the default save).
+   *  2. `agent.model.select` — the same durable record when the deployment
+   *     composes no sessionController but its loop still fixes the step
+   *     selection (DSH 0.2.2+). Never falls through to the request override
+   *     here: the loop would reject a request-time change.
+   *  3. The legacy in-memory request override — only for hosts with neither.
+   */
+  private async applySessionSelection(
+    agent: Agent,
+    selection: ModelSelection,
+  ): Promise<
+    | { kind: "host" }
+    | { kind: "agent" }
+    | { kind: "legacy" }
+    | { kind: "error"; message: string }
+  > {
+    const applied = await this.ops.selectSessionModel(agent.id, selection);
+    if (applied.kind === "error") return applied;
+    if (applied.kind === "host") {
+      this.modelOverrides.delete(agent.id);
+      return { kind: "host" };
+    }
+    if (this.ops.agentOwnsModelSelection(agent)) {
+      const recorded = this.ops.selectAgentModel(agent, selection);
+      if (recorded.kind === "error") return recorded;
+      if (recorded.kind === "recorded") {
+        this.modelOverrides.delete(agent.id);
+        return { kind: "agent" };
+      }
+    }
+    this.setModelOverride(agent.id, selection);
+    return { kind: "legacy" };
+  }
+
+  /**
+   * Drop a session's legacy in-memory model override. Called when the session
+   * leaves (disposed) and when its Agent proves the Host fixes the step
+   * selection from `agent.model.select` (DSH 0.2.2+): a leftover entry would
+   * otherwise be proposed in `agent/request` after step preparation.
+   */
+  clearModelOverride(sessionId: string): void {
+    this.modelOverrides.delete(sessionId);
+  }
+
+  /**
+   * Drop a legacy in-memory override when its Agent proves the Host fixes the
+   * step selection from `agent.model.select` (DSH 0.2.2+). A leftover entry
+   * recorded before the host owned selection would otherwise be proposed in
+   * `agent/request` after step preparation, which the loop rejects.
+   */
+  private reconcileModelOverride(agent: Agent): void {
+    if (this.ops.agentOwnsModelSelection(agent)) this.modelOverrides.delete(agent.id);
   }
 
   /**
@@ -7575,7 +7652,14 @@ export class WeChatDSHBridge {
     user: UserState,
     agent: Agent | undefined,
   ): { provider?: string; model?: string; reasoningEffort?: string } | undefined {
-    const override = agent ? this.modelOverrides.get(agent.id) : undefined;
+    // A host that fixes its step selection from `agent.model.select` never
+    // accepts a request-time override; a leftover entry is stale and must not
+    // mask the durable projection (`applyModelOverride` drops it on the next
+    // request, but `/status` may read before that).
+    const override =
+      agent && !this.ops.agentOwnsModelSelection(agent)
+        ? this.modelOverrides.get(agent.id)
+        : undefined;
     if (override) {
       if (override.reasoningEffort === undefined) {
         const def = this.ops.defaultModelSelection();

@@ -322,6 +322,13 @@ export type SessionModelSelectionOutcome =
   | { kind: "unsupported" }
   | { kind: "error"; message: string };
 
+/** Outcome of recording a selection through the Agent's own model accessor. */
+export type AgentModelSelectionOutcome =
+  | { kind: "recorded" }
+  /** The Agent exposes no `model.select` (pre-0.2.2 host). */
+  | { kind: "unsupported" }
+  | { kind: "error"; message: string };
+
 /**
  * Outcome of switching one session's agent preset (`/preset switch`).
  *
@@ -1265,16 +1272,59 @@ export class DshOps {
   }
 
   /**
-   * Whether the Host owns per-Session model selection — the `sessionController`
-   * Remote the GUI model picker rides on. DSH 0.2.2 fixes each step's
-   * provider/model/reasoning effort BEFORE the `agent/request` waterfall and
-   * throws when a listener returns a different one, so the legacy in-memory
-   * override must be neither written nor applied on such a host: the durable
-   * `model/selection` is the only route source.
+   * Whether the deployment composes the `sessionController` Remote that owns
+   * per-Session model selection (the GUI model picker's `selectModel`).
+   *
+   * This says the durable selection can be written through the controller. It
+   * does NOT say the loop fixes the step selection before `agent/request`:
+   * DSH 0.3 still fixes it on deployments that compose no controller. Use
+   * {@link agentOwnsModelSelection} for the request-time gate.
    */
   hostOwnsModelSelection(): boolean {
     const controller = this.get<SessionControllerService>("sessionController");
     return typeof controller?.selectModel === "function";
+  }
+
+  /**
+   * Whether this Agent records and fixes its own step model selection
+   * (DSH 0.2.2+): `agent.model.select` appends the durable `model/selection`
+   * the loop reads at step preparation. Once that is present the loop
+   * captures provider/model/reasoningEffort BEFORE the `agent/request`
+   * waterfall and throws when a listener returns anything else — even on a
+   * deployment that composes no `sessionController` (where
+   * {@link hostOwnsModelSelection} is false). This, not the controller, is
+   * the reliable gate for request-time rewrites.
+   */
+  agentOwnsModelSelection(agent: unknown): boolean {
+    return (
+      typeof (agent as { model?: { select?: unknown } } | undefined)?.model?.select === "function"
+    );
+  }
+
+  /**
+   * Record a Session's model selection through the Agent's own accessor
+   * (`agent.model.select`) — the same durable `model/selection` event the
+   * sessionController Remote would otherwise append. Used when the deployment
+   * composes no sessionController but the loop still fixes the step from
+   * that record (DSH 0.2.2+).
+   */
+  selectAgentModel(agent: unknown, selection: ModelSelection): AgentModelSelectionOutcome {
+    const model = (
+      agent as { model?: { select?: (selection: unknown) => void } } | undefined
+    )?.model;
+    if (typeof model?.select !== "function") return { kind: "unsupported" };
+    try {
+      model.select({
+        provider: selection.provider,
+        model: selection.model,
+        ...(selection.reasoningEffort !== undefined
+          ? { reasoningEffort: selection.reasoningEffort }
+          : {}),
+      });
+      return { kind: "recorded" };
+    } catch (err) {
+      return { kind: "error", message: err instanceof Error ? err.message : String(err) };
+    }
   }
 
   /**
