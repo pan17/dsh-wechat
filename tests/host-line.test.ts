@@ -23,9 +23,9 @@
  *   3. `>=0.2.0-rc.2` alone — the real predecessor. Correct floor, but no
  *      ceiling, so it admitted `0.3.0` and `1.0.0`.
  *
- * The current range has two arms: `>=0.2.1-0 <0.3.0-0` keeps every 0.2.x
+ * The current range has three arms: `>=0.2.1-0 <0.3.0-0` keeps every 0.2.x
  * prerelease, and `>=0.3.0-rc.1 <0.4.0-0` adds the 0.3 line (including its
- * rc). Per-tuple enumeration is unnecessary because the host evaluates with
+ * rc). A third arm admits 0.4.0 from alpha.1. The host evaluates with
  * `includePrerelease: true`; the `-0` fences are what keep future lines out.
  */
 
@@ -58,6 +58,9 @@ const MUST_ADMIT = [
   "0.3.0",
   "0.3.1",
   "0.3.99",
+  "0.4.0-alpha.1",
+  "0.4.0-rc.1",
+  "0.4.0",
 ];
 
 /** Versions it must reject, under plain AND includePrerelease. */
@@ -74,9 +77,12 @@ const MUST_REJECT = [
   // Older than the first 0.3 release we claim.
   "0.3.0-0",
   "0.3.0-alpha.1",
-  // The 0.4 line and beyond must stay out.
+  // Reject prereleases below the tested floor and untested patch lines.
   "0.4.0-0",
-  "0.4.0",
+  "0.4.0-alpha.0",
+  "0.4.1-0",
+  "0.4.1-alpha.1",
+  "0.4.1",
   "1.0.0",
 ];
 
@@ -121,7 +127,7 @@ describe("engines.dsh declares the host lines this plugin actually runs on", () 
 
   it("admits the 0.3 line through its rc and stable releases", () => {
     // The target host is 0.3.0-rc.1; its stable line and later patches are
-    // covered by the same arm, while the 0.4 fence stays closed.
+    // covered by the same arm, independent of the 0.4.0 arm.
     for (const version of ["0.3.0-rc.1", "0.3.0-rc.2", "0.3.0", "0.3.1", "0.3.99"]) {
       expect(
         semver.satisfies(version, RANGE, { includePrerelease: true }),
@@ -180,7 +186,7 @@ describe("@deepseek-ai/dsh peer mirrors the primary declaration", () => {
     // Guard against the assumption that `optional: true` exempts the plugin:
     // a wrong range is rejected (and the bundle skipped) either way.
     expect(semver.satisfies("99.0.0", PEER, { includePrerelease: true })).toBe(false);
-    expect(semver.satisfies("0.4.0", PEER, { includePrerelease: true })).toBe(false);
+    expect(semver.satisfies("0.4.1", PEER, { includePrerelease: true })).toBe(false);
   });
 });
 
@@ -203,8 +209,9 @@ describe("PUBLISH.md documents the declaration that actually ships", () => {
     expect(publishDoc).toMatch(/optional/);
   });
 
-  it("warns that both line fences need the -0 fence post", () => {
+  it("warns that the line fences need the -0 fence post", () => {
     expect(publishDoc).toContain("<0.3.0-0");
     expect(publishDoc).toContain("<0.4.0-0");
+    expect(publishDoc).toContain("<0.4.1-0");
   });
 });
