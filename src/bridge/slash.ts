@@ -1343,6 +1343,8 @@ export interface TurnView {
   reply: string;
   /** `turn/end` seq; absent means the turn is still running. */
   endSeq?: number;
+  /** True when a cold read closed a crashed turn only in memory (`interrupted`). */
+  interrupted?: boolean;
   /** When the human spoke (`user/message` event time). */
   promptTime?: number;
   /** When the turn closed (`turn/end` event time); absent while it runs. */
@@ -1403,7 +1405,7 @@ function turnRow(index: number, turn: TurnView): string {
   // A running turn has no closing event yet, which is a different fact from
   // a finished turn that produced no prose (tool-only or aborted).
   const reply = turnPreview(turn.reply, TURN_REPLY_PREVIEW)
-    || (turn.endSeq === undefined ? "（进行中）" : "（无回复）");
+    || (turn.endSeq === undefined ? "（进行中）" : turn.interrupted ? "（已中断）" : "（无回复）");
   return `${index}. ${rowSide("👤", turn.promptTime, prompt)} → ${rowSide("🤖", turn.replyTime, reply)}`;
 }
 
@@ -1478,7 +1480,9 @@ export function renderForkList(
 export function renderTurnDetail(turn: TurnView, index: number, emoji = "🔀"): string {
   const prompt = turn.prompt.trim() || "（这一轮没有文字提示词）";
   const reply = turn.reply.trim()
-    || (turn.endSeq === undefined ? "（这一轮还在进行中）" : "（这一轮没有文字回复）");
+    || (turn.endSeq === undefined
+      ? "（这一轮还在进行中）"
+      : turn.interrupted ? "（这一轮已中断，没有文字回复）" : "（这一轮没有文字回复）");
   const lines = [
     `${emoji} 第 ${index} 轮`,
     "",
@@ -1518,7 +1522,7 @@ export function renderHistoryDetail(turn: TurnView, index: number): string {
 function historyLastBlock(index: number, turn: TurnView): string {
   const prompt = turn.prompt.trim() || "（无文字）";
   const reply = turn.reply.trim()
-    || (turn.endSeq === undefined ? "（进行中）" : "（无回复）");
+    || (turn.endSeq === undefined ? "（进行中）" : turn.interrupted ? "（已中断）" : "（无回复）");
   return [
     `${index}. ${blockLabel("👤 你", turn.promptTime)}`,
     prompt,

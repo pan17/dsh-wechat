@@ -46,6 +46,7 @@ import type {
   SessionTurn,
   SkillEntry,
   TeamModeState,
+  Workspace,
 } from "../dsh/ops.js";
 import type { Agent, AgentSessionLike, AskUserQuestionAnswer, AskUserQuestionItem } from "../dsh/types.js";
 import {
@@ -3975,22 +3976,41 @@ export class WeChatDSHBridge {
     if (record.header.cwd) {
       const workspaces = this.ops.listWorkspaces();
       const users = this.state.all();
+      // DSH 0.4 removed Workspace.path: the directories now come from the
+      // workspace's default environment (possibly several per workspace).
+      // Older hosts keep exposing the single legacy `path`.
+      const workspaceDirs = new Map<string, string[]>();
+      const allWorkspaceDirs: string[] = [];
+      for (const workspace of workspaces) {
+        const directories = this.ops.workspaceDirectories(workspace);
+        workspaceDirs.set(workspace.id, directories);
+        allWorkspaceDirs.push(...directories);
+      }
       // Canonical compare (host rule): the session's recorded cwd and each
       // user's cwd may spell the same directory differently, and the
       // workspace roster is the authority the host itself uses.
       const resolved = await this.canonicalizePaths([
         record.header.cwd,
-        ...workspaces.map((w) => w.path),
+        ...allWorkspaceDirs,
         ...users.map((u) => u.cwd),
       ]);
       const sessionCwd = resolved.get(record.header.cwd);
+      // DSH 0.4: membership is authoritative — a Session belongs to the
+      // workspace that accounts its id, whatever directory it works in. The
+      // directory comparison stays as the fallback for an unowned session.
       const owningWs =
-        workspaces.find((w) => resolved.get(w.path) === sessionCwd)
-        ?? workspaces.find((w) => w.sessionIds.includes(sessionId));
+        workspaces.find((w) => w.sessionIds.includes(sessionId))
+        ?? workspaces.find((w) =>
+          (workspaceDirs.get(w.id) ?? []).some((dir) => resolved.get(dir) === sessionCwd),
+        );
       if (owningWs) {
-        const wsCwd = resolved.get(owningWs.path);
+        const wsDirs = new Set(
+          (workspaceDirs.get(owningWs.id) ?? [])
+            .map((dir) => resolved.get(dir))
+            .filter((dir): dir is string => dir !== undefined),
+        );
         for (const user of users) {
-          if (!seen.has(user.userId) && resolved.get(user.cwd) === wsCwd) {
+          if (!seen.has(user.userId) && wsDirs.has(resolved.get(user.cwd) ?? "")) {
             recipients.push(user);
             seen.add(user.userId);
           }
@@ -4949,17 +4969,29 @@ export class WeChatDSHBridge {
         // separator or a `.` segment still matches its workspace.
         const userCwd = await canonicalPath(user.cwd);
         const canonicalWsPaths = new Map<string, string>();
+        // DSH 0.4: a Session belongs to the workspace that accounts its id,
+        // whatever directory it works in — several workspaces can share one
+        // main directory, so prefer that ownership for the 「当前」 marker and
+        // fall back to the canonical-path comparison for an unowned session.
+        const owningWorkspace = user.sessionId
+          ? workspaces.find((ws) => ws.sessionIds.includes(user.sessionId))
+          : undefined;
         const lines = [`📂 工作区列表（按添加顺序，共 ${workspaces.length} 个）`];
         for (let i = 0; i < shown.length; i++) {
           const ws = shown[i]!;
-          let wsPath = canonicalWsPaths.get(ws.path);
+          // DSH 0.4 removed Workspace.path: the directory lives in the
+          // workspace's default environment. Older hosts still expose `path`.
+          const wsDir = this.ops.workspaceMainDirectory(ws) ?? "（目录不可用）";
+          let wsPath = canonicalWsPaths.get(ws.id);
           if (wsPath === undefined) {
-            wsPath = await canonicalPath(ws.path);
-            canonicalWsPaths.set(ws.path, wsPath);
+            wsPath = await canonicalPath(wsDir);
+            canonicalWsPaths.set(ws.id, wsPath);
           }
-          const current = wsPath === userCwd ? " ◀ 当前" : "";
+          const current = owningWorkspace
+            ? (ws.id === owningWorkspace.id ? " ◀ 当前" : "")
+            : (wsPath === userCwd ? " ◀ 当前" : "");
           const visibleCount = ws.sessionIds.filter((id) => !archived.has(id)).length;
-          lines.push(`${i + 1}. ${ws.title} — ${ws.path}（${visibleCount} 会话）${current}`);
+          lines.push(`${i + 1}. ${ws.title} — ${wsDir}（${visibleCount} 会话）${current}`);
         }
         lines.push("", "切换: /workspace switch <编号|路径>");
         if (shown.length < workspaces.length) {
@@ -4978,8 +5010,9 @@ export class WeChatDSHBridge {
           await this.sendReply(userId, `⚠️ 无法创建工作区: ${cmd.path}（目录不存在或不是目录）`);
           return;
         }
-        const restored = await this.switchUserWorkspace(user, ws.path);
-        await this.sendReply(userId, await this.formatWorkspaceSwitchReply(user, "已添加并切换到工作区", ws.title, ws.path, restored));
+        const wsDir = this.ops.workspaceMainDirectory(ws) ?? cmd.path;
+        const restored = await this.switchUserWorkspace(user, ws);
+        await this.sendReply(userId, await this.formatWorkspaceSwitchReply(user, "已添加并切换到工作区", ws.title, wsDir, restored));
         return;
       }
       case "switch": {
@@ -5003,8 +5036,13 @@ export class WeChatDSHBridge {
           await this.sendReply(userId, `⚠️ 找不到工作区: ${cmd.target}`);
           return;
         }
-        const restored = await this.switchUserWorkspace(user, ws.path);
-        await this.sendReply(userId, await this.formatWorkspaceSwitchReply(user, "已切换到工作区", ws.title, ws.path, restored));
+        const wsDir = this.ops.workspaceMainDirectory(ws);
+        if (!wsDir) {
+          await this.sendReply(userId, `⚠️ 工作区「${ws.title}」没有可用的目录，无法切换。`);
+          return;
+        }
+        const restored = await this.switchUserWorkspace(user, ws);
+        await this.sendReply(userId, await this.formatWorkspaceSwitchReply(user, "已切换到工作区", ws.title, wsDir, restored));
         return;
       }
     }
@@ -5015,16 +5053,19 @@ export class WeChatDSHBridge {
    * Returns the restored session id, or "" when the workspace has none
    * (the next user message will create one — this method does not mint).
    */
-  private async switchUserWorkspace(user: UserState, workspacePath: string): Promise<string> {
+  private async switchUserWorkspace(user: UserState, workspace: Workspace): Promise<string> {
+    const workspacePath = this.ops.workspaceMainDirectory(workspace) ?? user.cwd;
     this.lastSessionListByUser.delete(user.userId);
     this.clearSessionOutput(user.sessionId);
     user.cwd = workspacePath;
     user.cwdExplicit = true;
     user.sessionId = "";
-    // Prefer the workspace's newest non-archived candidate session.
-    const ws = this.ops.listWorkspaces().find((w) => w.path === workspacePath);
+    // Prefer the workspace's newest non-archived candidate session. Use the
+    // workspace the caller picked: DSH 0.4 can have several workspaces that
+    // share one main directory, so looking the picked row up by path again
+    // could land on a different workspace.
     const archived = new Set(this.ops.archivedSessionIds());
-    const candidate = ws?.sessionIds.find((id) => !archived.has(id));
+    const candidate = workspace.sessionIds.find((id) => !archived.has(id));
     if (candidate) {
       user.sessionId = candidate;
     }
@@ -7223,6 +7264,7 @@ export class WeChatDSHBridge {
           user: maskUserId(userId),
           enabled: st.enabled,
           changed: outcome.changed,
+          defaultSave: outcome.defaultSave,
         });
         const lines: string[] = [];
         if (!outcome.changed) {
@@ -7238,6 +7280,13 @@ export class WeChatDSHBridge {
         const board = boardLine(st);
         if (board) lines.push(board);
         lines.push("已保存到当前根会话（立即生效，重启后保持）。");
+        // DSH 0.4: the Team menu also saves the choice as the default for new
+        // root Sessions. Older hosts do not expose that field — say nothing.
+        if (outcome.defaultSave === "saved") {
+          lines.push("已设为新根会话的默认值（新会话沿用此开关）。");
+        } else if (outcome.defaultSave === "failed") {
+          lines.push("⚠️ 当前会话已切换，但无法确认新会话的默认值是否已保存。");
+        }
         await this.sendReply(userId, lines.join("\n\n"));
         return;
       }
@@ -7861,7 +7910,9 @@ export class WeChatDSHBridge {
       if (bound?.cwd) roots.add(bound.cwd);
     }
     for (const workspace of this.ops.listWorkspaces()) {
-      if (workspace.path) roots.add(workspace.path);
+      // DSH 0.4: the workspace's directories are its default environment's
+      // resources (several are possible); older hosts expose one `path`.
+      for (const directory of this.ops.workspaceDirectories(workspace)) roots.add(directory);
     }
     return [...roots];
   }

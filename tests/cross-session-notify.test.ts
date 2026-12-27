@@ -260,23 +260,37 @@ describe("cross-session recipient resolution uses the host's path canon", () => 
      * `[]` to force the decision through the cwd/path comparison alone.
      */
     workspaceSessionIds?: string[];
+    /** DSH 0.4: the workspace's default-environment directory resources (no `path`). */
+    dsh04Resources?: Array<{ kind: string; path: string }>;
   }) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wx-recip-"));
     const ctx: any = {
       get: (name: string) => {
         if (name === "workspaceRegistry") {
-          return {
-            list: () => [
-              {
+          const workspace = opts.dsh04Resources
+            ? {
+                id: "ws1",
+                title: "ws",
+                sessionIds: opts.workspaceSessionIds ?? ["sess-B"],
+                createdAt: "",
+                defaultEnvironmentId: "env1",
+              }
+            : {
                 path: opts.workspacePath,
                 title: "ws",
                 sessionIds: opts.workspaceSessionIds ?? ["sess-B"],
                 createdAt: "",
                 id: "ws1",
-              },
-            ],
-            archivedSessionIds: [],
-          };
+              };
+          const registry: Record<string, unknown> = { list: () => [workspace], archivedSessionIds: [] };
+          if (opts.dsh04Resources) {
+            registry.environments = {
+              mainDirectory: () => opts.dsh04Resources!.find((r) => r.kind === "dir")?.path,
+              get: () => ({ id: "env1", resources: opts.dsh04Resources }),
+              require: () => ({ id: "env1", resources: opts.dsh04Resources }),
+            };
+          }
+          return registry;
         }
         if (name === "sessionQuery") {
           return {
@@ -385,6 +399,29 @@ describe("cross-session recipient resolution uses the host's path canon", () => 
     bridge.handleSessionEvent("sess-B", { type: "turn/end", time: Date.now(), data: {} });
     await waitFor(() => completionNotices().length > 0);
     expect(completionNotices().map((n) => n.to)).toEqual(["u1"]);
+  });
+
+  it("uses the 0.4 default environment's directories when the workspace has no path", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wx-recip-"));
+    const unrelated = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wx-recip-"));
+    const bridge = makeBridgeForCwd({
+      workspacePath: "C:\\ignored",
+      sessionCwd: dir,
+      users: [
+        { id: "u1", cwd: unrelated },
+        { id: "u2", cwd: dir },
+      ],
+      // No session accounting: the 0.4 environment directory is the only way
+      // to find the owning workspace (the workspace has no `path` at all).
+      workspaceSessionIds: [],
+      dsh04Resources: [
+        { kind: "dir", path: dir },
+        { kind: "file", path: path.join(dir, "README.md") },
+      ],
+    });
+    bridge.handleSessionEvent("sess-B", { type: "turn/end", time: Date.now(), data: {} });
+    await waitFor(() => completionNotices().length > 0);
+    expect(completionNotices().map((n) => n.to)).toEqual(["u2"]);
   });
 });
 

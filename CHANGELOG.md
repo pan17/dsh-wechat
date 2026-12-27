@@ -5,6 +5,17 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **兼容 DeepSeek Harness 0.4.0-rc.1。** `engines.dsh` 与 `@deepseek-ai/dsh` peer 都扩到 0.2 / 0.3 / 0.4 三条线：`>=0.2.1-0 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0 || >=0.4.0-rc.1 <0.5.0-0`。
+- **工作区目录改读默认环境（0.4 移除了 `Workspace.path`）。** `/workspace` 的列表、当前标记与切换、跨会话通知的收件人、`send_wechat` 的发送根目录，都改从工作区的 `defaultEnvironmentId` 读 `workspaceRegistry.environments.mainDirectory(id)` 和 `environments.get(id).resources`（全部 `dir` 资源）；0.2 / 0.3 宿主仍回退到 `path`。0.4 的会话归属按 `sessionIds` / `resolveBySession()` 判定：同一目录下的多个工作区切换时恢复各自名下的会话，已归属的会话也不再重复 `attachSession`。
+- **`/team` 同时保存新会话的默认值。** DSH 0.4 的 GUI 团队开关会写 `agent-team.defaultEnabled`，现在 `/team on|off|toggle` 在 `agentTeams.setEnabled` 成功后用 `settings.update` 写同一个设置，并在回复里说明已保存。写入失败不回滚当前会话已落盘的 `team/mode`，只提示「无法确认新会话的默认值是否已保存」；0.3 宿主没有这个可写设置时不写也不提示。
+
+### Fixed
+
+- **冷读中断轮次的 `/fork switch` 不再被 0.3.0-rc.2+ 的 stored-only 截点拒绝。** 改用 `sessionQuery.observeSession()` 的 `persistedEventCount` 区分已存储事件和冷读在内存补出的 `interrupted` 结束事件：对中断轮次取最后一个已存储事件的 seq 作为分叉边界（子会话由宿主以 `forked` 结束该轮），列表/详情标注「已中断」并照常给出 `/fork switch` 提示。没有 `observeSession` 的旧宿主退回 `readSession` 的原行为。
+- 补充 0.4 兼容性测试：0.4 形工作区（无 `path`）的目录读取与切换、环境多目录的发送根目录、团队默认值写入 / 失败 / 不适用分支，以及中断轮次的 stored 截点。
+
 ## [0.18.0] - 2026-12-23
 
 ### Added

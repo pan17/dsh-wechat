@@ -263,8 +263,20 @@ describe("grouped process delivery", () => {
 
   it("clears process when switching workspaces and ignores the old session", async () => {
     assistant({ type: "reasoning", text: "旧会话过程" }); call();
-    const internals = bridge as unknown as { state: { getUser(u: string): unknown }; switchUserWorkspace(u: unknown, cwd: string): Promise<string> };
-    await internals.switchUserWorkspace(internals.state.getUser("u1"), "C:\\other");
+    const internals = bridge as unknown as {
+      state: { getUser(u: string): unknown };
+      switchUserWorkspace(
+        u: unknown,
+        workspace: { id: string; path: string; title: string; createdAt: string; sessionIds: string[] },
+      ): Promise<string>;
+    };
+    await internals.switchUserWorkspace(internals.state.getUser("u1"), {
+      id: "w-other",
+      path: "C:\\other",
+      title: "other",
+      createdAt: "",
+      sessionIds: [],
+    });
     result(); emit("turn/end", {}); await b().outboundSerial;
     expect(texts()).toEqual([]); expect(b().processes.size).toBe(0);
   });

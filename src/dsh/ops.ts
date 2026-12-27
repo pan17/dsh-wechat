@@ -23,14 +23,48 @@ export type BusyEnterBehavior = "queue" | "steer";
 /** Settings namespace owning the busy-Enter preference (dsh-client-ui-conversation). */
 export const BUSY_ENTER_NAMESPACE = "ui-conversation";
 
+/** Settings namespace owning the Agent Teams default (dsh-agent-team, DSH 0.4+). */
+export const TEAM_SETTINGS_NAMESPACE = "agent-team";
+
 // ─── Structural service shapes (verified against the running harness) ───
 
 export interface Workspace {
   readonly id: string;
-  readonly path: string;
+  /**
+   * Legacy (DSH < 0.4) workspace directory.
+   *
+   * DSH 0.4 removed it from the Workspace record: the directory now lives in
+   * the workspace's default environment (`defaultEnvironmentId`). Read it
+   * through {@link DshOps.workspaceMainDirectory} instead of this field.
+   */
+  readonly path?: string;
   readonly title: string;
   readonly createdAt: string;
   readonly sessionIds: readonly string[];
+  /** DSH 0.4+: the workspace-owned environment new sessions start in. */
+  readonly defaultEnvironmentId?: string;
+}
+
+/** One resource of a DSH 0.4 workspace environment (only `dir` exists today). */
+export interface WorkspaceEnvironmentResource {
+  readonly kind: string;
+  readonly path: string;
+}
+
+/** One DSH 0.4 workspace environment: an ordered directory list. */
+export interface WorkspaceEnvironment {
+  readonly id: string;
+  readonly resources: readonly WorkspaceEnvironmentResource[];
+}
+
+/**
+ * The `workspaceRegistry.environments` store (DSH 0.4+). Optional because
+ * older hosts only carry the single `Workspace.path` field.
+ */
+export interface WorkspaceEnvironmentStore {
+  get?(id: string): WorkspaceEnvironment | undefined;
+  require?(id: string): WorkspaceEnvironment;
+  mainDirectory?(id: string): string;
 }
 
 export interface SessionRecord {
@@ -86,6 +120,8 @@ export interface WorkspaceRegistry {
   list(): Workspace[];
   create(path: string, title?: string): Promise<Workspace>;
   resolveByPath(path: string): Promise<Workspace | undefined>;
+  /** DSH 0.4+: workspace environments. Absent on older hosts. */
+  readonly environments?: WorkspaceEnvironmentStore;
   /**
    * Registry-global archive set (dsh-workspace): sessions hidden from every
    * grouping surface. Archiving keeps the session's workspace slot; this is
@@ -132,6 +168,65 @@ export interface WorkspaceRegistry {
  */
 export type PinOutcome = "ok" | "archived" | "unknown" | "unavailable" | "failed";
 
+/** One raw session event as the turn fold reads it (`seq` is the fork coordinate). */
+export interface SessionLogEventRecord {
+  type: string;
+  time?: number;
+  data?: unknown;
+  seq?: number;
+}
+
+/**
+ * One live-preferred session observation (DSH `sessionQuery.observeSession`).
+ *
+ * For a COLD read, `persistedEventCount` says how many of `events` are stored:
+ * the rest are deterministic in-memory `interrupted` turn closers appended by
+ * the reader for a log whose writer crashed mid-turn. A live observation
+ * omits it — every live event is stored.
+ */
+export interface SessionObservation {
+  readonly events: readonly SessionLogEventRecord[];
+  readonly persistedEventCount?: number;
+  /**
+   * Named dispose for hosts/mocks that expose one. The real DSH observation
+   * is a Cordis `Disposable`: it only exposes `[Symbol.dispose]()`, which
+   * {@link releaseSessionObservation} releases (see the helper's note).
+   */
+  dispose?(): void | Promise<void>;
+}
+
+/**
+ * Release one session observation lease.
+ *
+ * DSH's `SessionObservation` is a Cordis `Disposable`: callers use
+ * `using observation = await sessionQuery.observeSession(...)`, i.e. the
+ * release method is the `Symbol.dispose` symbol, NOT a named `.dispose()`.
+ * Skipping it pins the cold-observation cache entry forever (`refs > 0`).
+ * The ES2022 type lib has no typed `Symbol.dispose`, hence the runtime lookup.
+ * A named `dispose()` is honoured too for older shapes and test doubles.
+ */
+function releaseSessionObservation(observation: SessionObservation | undefined): void {
+  if (!observation) return;
+  try {
+    const table = observation as unknown as {
+      [key: symbol]: unknown;
+      dispose?: () => void | Promise<void>;
+    };
+    const symbolDispose = (Symbol as unknown as { dispose?: symbol }).dispose;
+    const release = symbolDispose === undefined ? undefined : table[symbolDispose];
+    const fn = typeof release === "function"
+      ? (release as () => unknown)
+      : observation.dispose;
+    if (typeof fn !== "function") return;
+    const result = fn.call(observation);
+    if (result && typeof (result as { then?: unknown }).then === "function") {
+      void Promise.resolve(result).catch(() => {});
+    }
+  } catch {
+    // A lease teardown failure must not lose the events already read.
+  }
+}
+
 export interface SessionQuery {
   listSessions(): Promise<SessionRecord[]>;
   readTitle(sessionId: string): Promise<{ title?: string } | undefined>;
@@ -143,8 +238,17 @@ export interface SessionQuery {
    * rides along on every event — it is the coordinate `/fork` cuts at.
    */
   readSession?(sessionId: string): Promise<{
-    events: Array<{ type: string; time?: number; data?: unknown; seq?: number }>;
+    events: SessionLogEventRecord[];
   }>;
+  /**
+   * Observation with the stored-event boundary (DSH 0.3+). Preferred over
+   * `readSession` by the turn fold: only its `persistedEventCount` lets the
+   * fold tell a STORED `turn/end` from a cold-read `interrupted` closer.
+   */
+  observeSession?(
+    sessionId: string,
+    options?: { readonly projectionMode?: "all" | "none" },
+  ): Promise<SessionObservation>;
 }
 
 /** Listing facts folded from a session log without a full `listEvents` inspect. */
@@ -287,6 +391,14 @@ export interface SessionTurn {
    */
   endSeq?: number;
   /**
+   * True when the turn had no STORED `turn/end`: a cold read only closed it
+   * in memory with an `interrupted` closer (the writer stopped mid-turn).
+   * `endSeq` is then the last stored seq — a boundary the host accepts and
+   * closes with a `forked` reason in the child (DSH 0.3.0-rc.2+ refuses an
+   * `atSeq` pointing at an in-memory closer).
+   */
+  interrupted?: boolean;
+  /**
    * Event time of the human `user/message` that filled the prompt.
    *
    * Kept separate from {@link replyTime}: a turn can run for minutes, and the
@@ -395,8 +507,15 @@ export interface TeamModeState {
   failure?: string;
 }
 
+/**
+ * Whether the choice was also saved as the default for NEW root sessions
+ * (`agent-team.defaultEnabled`, DSH 0.4+). `unsupported` means the host does
+ * not expose that settings field (older hosts) — nothing to report there.
+ */
+export type TeamDefaultSaveOutcome = "saved" | "failed" | "unsupported";
+
 export type TeamSetOutcome =
-  | { kind: "ok"; changed: boolean; state: TeamModeState }
+  | { kind: "ok"; changed: boolean; state: TeamModeState; defaultSave: TeamDefaultSaveOutcome }
   /** `agentTeams` service (or its methods) is not mounted in this profile. */
   | { kind: "unsupported" }
   /** Host refused a descendant session (`TEAM_LEAD_REQUIRED`). */
@@ -581,6 +700,63 @@ export class DshOps {
 
   listWorkspaces(): Workspace[] {
     return this.get<WorkspaceRegistry>("workspaceRegistry")?.list() ?? [];
+  }
+
+  /**
+   * The directory a workspace starts new sessions in.
+   *
+   * DSH 0.4 removed `Workspace.path`. A workspace now owns an environment — an
+   * ordered directory list named by `defaultEnvironmentId` — and
+   * `environments.mainDirectory(id)` reports its main directory (the first
+   * resource). Older hosts still expose the single `path`, kept as the
+   * fallback so both shapes work.
+   */
+  workspaceMainDirectory(workspace: Workspace): string | undefined {
+    const environmentId = workspace.defaultEnvironmentId;
+    const environments = this.get<WorkspaceRegistry>("workspaceRegistry")?.environments;
+    if (environmentId && environments) {
+      try {
+        const directory = environments.mainDirectory?.(environmentId);
+        if (typeof directory === "string" && directory.length > 0) return directory;
+      } catch {
+        // Unknown environment: try its resource list, then the legacy field.
+      }
+      try {
+        const environment = environments.get?.(environmentId) ?? environments.require?.(environmentId);
+        const first = environment?.resources?.[0];
+        if (first?.kind === "dir" && typeof first.path === "string" && first.path.length > 0) {
+          return first.path;
+        }
+      } catch {
+        // Fall through to the legacy path.
+      }
+    }
+    return typeof workspace.path === "string" && workspace.path.length > 0 ? workspace.path : undefined;
+  }
+
+  /**
+   * Every directory of a workspace's default environment. A DSH 0.4
+   * environment can grant several directories; older hosts expose one `path`.
+   */
+  workspaceDirectories(workspace: Workspace): string[] {
+    const environmentId = workspace.defaultEnvironmentId;
+    const environments = this.get<WorkspaceRegistry>("workspaceRegistry")?.environments;
+    if (environmentId && environments) {
+      try {
+        const environment = environments.get?.(environmentId) ?? environments.require?.(environmentId);
+        const directories = (environment?.resources ?? [])
+          .filter(
+            (resource) =>
+              resource?.kind === "dir" && typeof resource.path === "string" && resource.path.length > 0,
+          )
+          .map((resource) => resource.path);
+        if (directories.length > 0) return directories;
+      } catch {
+        // Fall through to the main directory / legacy path.
+      }
+    }
+    const main = this.workspaceMainDirectory(workspace);
+    return main ? [main] : [];
   }
 
   /** Sessions hidden from every grouping surface (dsh-workspace archive set). */
@@ -1022,7 +1198,9 @@ export class DshOps {
    *
    * Two sources, in this order: the live in-memory log first (no I/O, and the
    * bound session is normally live), then the persisted
-   * `sessionQuery.readSession()` read (full validated events with `data`).
+   * `sessionQuery.observeSession()` observation (full validated events with
+   * `data`, plus `persistedEventCount` for a cold read). Older hosts without
+   * `observeSession` fall back to `sessionQuery.readSession()`.
    * `listEvents` is deliberately NOT a fallback — since 0.1.2 it is
    * metadata-only and cannot reconstruct prompt/reply text, so folding it
    * would silently produce empty turns.
@@ -1031,21 +1209,38 @@ export class DshOps {
    */
   private async sessionLogRecords(
     sessionId: string,
-  ): Promise<Array<{ type: string; time?: number; data?: unknown; seq?: number }>> {
+  ): Promise<{ events: SessionLogEventRecord[]; persistedEventCount?: number }> {
     try {
       const agents = this.get<{ get(id: string): { session?: AgentSession } | undefined }>("agents");
       const events = sessionEvents(agents?.get(sessionId)?.session);
-      if (events.length > 0) return [...events];
+      if (events.length > 0) return { events: [...events] };
     } catch {
       // fall through to persisted path
     }
     const query = this.get<SessionQuery>("sessionQuery");
-    if (!query || typeof query.readSession !== "function") return [];
+    if (!query) return { events: [] };
+    if (typeof query.observeSession === "function") {
+      let observation: SessionObservation | undefined;
+      try {
+        observation = await query.observeSession(sessionId, { projectionMode: "none" });
+        const events = [...(observation?.events ?? [])];
+        const persisted = observation?.persistedEventCount;
+        return {
+          events,
+          ...(typeof persisted === "number" ? { persistedEventCount: persisted } : {}),
+        };
+      } catch {
+        // Fall through to readSession (hosts without a working observation).
+      } finally {
+        releaseSessionObservation(observation);
+      }
+    }
+    if (typeof query.readSession !== "function") return { events: [] };
     try {
       const snapshot = await query.readSession(sessionId);
-      return snapshot.events ?? [];
+      return { events: snapshot.events ?? [] };
     } catch {
-      return [];
+      return { events: [] };
     }
   }
 
@@ -1090,16 +1285,31 @@ export class DshOps {
    *   - `turn/end` commits the draft as the reply and records its own seq,
    *     which is the exact inclusive fork boundary.
    *
+   * DSH 0.3.0-rc.2+ only forks at STORED events. A cold read balances a
+   * crashed tail turn with an in-memory `interrupted` turn/end whose seq is
+   * past `persistedEventCount`; that seq is refused as an `atSeq`. For such
+   * a turn the fold marks `interrupted` and uses the last STORED seq as the
+   * boundary — the host accepts it and closes the inherited open turn with a
+   * `forked` reason (the documented stored-boundary fork).
+   *
    * Synthesized user-role messages (compaction checkpoints, plugin context,
    * goal rounds — see {@link userMessageRole}) never become a prompt.
    */
   private turnEntries(
-    events: readonly { type: string; time?: number; data?: unknown; seq?: number }[],
+    events: readonly SessionLogEventRecord[],
+    persistedEventCount?: number,
   ): SessionTurn[] {
     const turns: SessionTurn[] = [];
     let draft = "";
+    let lastStoredSeq: number | undefined;
     for (const event of events) {
       if (!event || typeof event !== "object") continue;
+      if (
+        typeof event.seq === "number"
+        && (persistedEventCount === undefined || event.seq < persistedEventCount)
+      ) {
+        lastStoredSeq = event.seq;
+      }
       switch (event.type) {
         case "turn/start": {
           const turn = (event.data as { turn?: unknown } | undefined)?.turn;
@@ -1153,10 +1363,15 @@ export class DshOps {
             draft = "";
             break;
           }
+          const synthetic = persistedEventCount !== undefined
+            && typeof event.seq === "number"
+            && event.seq >= persistedEventCount;
+          const boundary = synthetic ? lastStoredSeq : event.seq;
           turns[turns.length - 1] = {
             ...last,
             ...(draft === "" ? {} : { reply: draft }),
-            ...(typeof event.seq === "number" ? { endSeq: event.seq } : {}),
+            ...(typeof boundary === "number" ? { endSeq: boundary } : {}),
+            ...(synthetic ? { interrupted: true } : {}),
             // The reply's clock is the closing event, which is when the answer
             // was committed — not the prompt's time, which `...last` carries.
             ...(typeof event.time === "number" ? { replyTime: event.time } : {}),
@@ -1175,14 +1390,15 @@ export class DshOps {
    * Every turn of one session, oldest first, with full prompt/reply text and
    * the closing seq `/fork switch` cuts at.
    *
-   * A turn whose `endSeq` is absent is still running (or was interrupted
-   * before its closing event reached the log) — it is listed, but cannot be
-   * forked from.
+   * A turn whose `endSeq` is absent is still running — it is listed, but
+   * cannot be forked from. A cold-read `interrupted` turn keeps a STORED
+   * `endSeq` (see {@link turnEntries}) so it stays forkable.
    */
   async readSessionTurns(sessionId: string): Promise<SessionTurn[]> {
     if (!sessionId) return [];
     try {
-      return this.turnEntries(await this.sessionLogRecords(sessionId));
+      const log = await this.sessionLogRecords(sessionId);
+      return this.turnEntries(log.events, log.persistedEventCount);
     } catch {
       return [];
     }
@@ -1662,6 +1878,11 @@ export class DshOps {
    * durable `team/mode` event and flushes it, so the choice survives resume
    * and shows up in the GUI immediately. Existing children and tasks are
    * deliberately left untouched (host semantics).
+   *
+   * DSH 0.4's Team menu also saves the choice as the default for new root
+   * Sessions (`agent-team.defaultEnabled`), so this does the same. A failed
+   * default write never undoes or masks the current Session's durable
+   * selection: it is reported separately through {@link TeamSetOutcome}.
    */
   async setTeamMode(agent: Agent, enabled: boolean): Promise<TeamSetOutcome> {
     const service = this.agentTeams();
@@ -1685,12 +1906,47 @@ export class DshOps {
         kind: "ok",
         changed: before === undefined ? true : before !== after,
         state: this.teamState(root),
+        defaultSave: await this.saveTeamDefault(enabled),
       };
     } catch (err) {
       if ((err as { code?: unknown } | undefined)?.code === "TEAM_LEAD_REQUIRED") {
         return { kind: "lead-required" };
       }
       return { kind: "error", message: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  /**
+   * Save the Team choice as the default for NEW root sessions — the same
+   * `agent-team.defaultEnabled` settings field the DSH 0.4 GUI's Team menu
+   * writes. Returns `unsupported` on older hosts, where settings does not
+   * advertise that field (no live form to write); the current Session's
+   * `team/mode` selection is unaffected either way.
+   */
+  async saveTeamDefault(enabled: boolean): Promise<TeamDefaultSaveOutcome> {
+    const settings = this.get<SettingsService>("settings");
+    if (!settings || typeof settings.describe !== "function") return "unsupported";
+    let descriptor: { ns: string } | undefined;
+    try {
+      const descriptors = settings.describe();
+      // Settings namespaces are config-row ids; a profile-scoped deployment
+      // may prefix the base id (`<profile>:agent-team`).
+      descriptor = descriptors?.find((row) => row.ns === TEAM_SETTINGS_NAMESPACE)
+        ?? descriptors?.find((row) => row.ns.endsWith(`:${TEAM_SETTINGS_NAMESPACE}`));
+    } catch (err) {
+      console.error(`[dsh-wechat] read settings namespaces for team default failed: ${String(err)}`);
+      return "failed";
+    }
+    // DSH 0.4 describes `agent-team` because defaultEnabled is a volatile
+    // field. A describe-capable host that does not advertise it is an older
+    // host where the default is not a live setting — do not write blindly.
+    if (!descriptor) return "unsupported";
+    try {
+      await settings.update(descriptor.ns as SettingsNamespace, { defaultEnabled: enabled });
+      return "saved";
+    } catch (err) {
+      console.error(`[dsh-wechat] save team default failed: ${String(err)}`);
+      return "failed";
     }
   }
 

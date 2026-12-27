@@ -89,7 +89,6 @@ export interface EnsureAgentOptions {
 
 /** Minimal workspace entity surface (dsh-workspace). */
 interface WorkspaceEntity {
-  readonly path: string;
   readonly title: string;
   readonly sessionIds: readonly string[];
   attachSession(sessionId: string): Promise<void>;
@@ -272,9 +271,17 @@ export class AgentStore {
     const registry = this.ctx.get<{
       create(path: string, title?: string): Promise<WorkspaceEntity>;
       resolveByPath(path: string): Promise<WorkspaceEntity | undefined>;
+      resolveBySession?(sessionId: string): WorkspaceEntity | undefined;
     }>("workspaceRegistry");
     if (!registry) return undefined;
     try {
+      // DSH 0.4: a Session belongs to the workspace that accounts its id,
+      // whatever directory it works in. Membership is by id now, so a resumed
+      // session may already be owned; `attachSession` would throw
+      // WorkspaceSessionOwnedError, and the existing membership is exactly
+      // what we want. Older hosts have no resolveBySession and keep the
+      // cwd-based path below.
+      if (registry.resolveBySession?.(sessionId)) return undefined;
       let workspace = await registry.resolveByPath(cwd);
       if (!workspace) workspace = await registry.create(cwd);
       await workspace.attachSession(sessionId);

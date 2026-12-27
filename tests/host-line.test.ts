@@ -23,9 +23,10 @@
  *   3. `>=0.2.0-rc.2` alone — the real predecessor. Correct floor, but no
  *      ceiling, so it admitted `0.3.0` and `1.0.0`.
  *
- * The current range has two arms: `>=0.2.1-0 <0.3.0-0` keeps every 0.2.x
- * prerelease, and `>=0.3.0-rc.1 <0.4.0-0` adds the 0.3 line (including its
- * rc). Per-tuple enumeration is unnecessary because the host evaluates with
+ * The current range has three arms: `>=0.2.1-0 <0.3.0-0` keeps every 0.2.x
+ * prerelease, `>=0.3.0-rc.1 <0.4.0-0` adds the 0.3 line, and
+ * `>=0.4.0-rc.1 <0.5.0-0` adds the 0.4 line (whose first claimed prerelease is
+ * rc.1). Per-tuple enumeration is unnecessary because the host evaluates with
  * `includePrerelease: true`; the `-0` fences are what keep future lines out.
  */
 
@@ -58,6 +59,10 @@ const MUST_ADMIT = [
   "0.3.0",
   "0.3.1",
   "0.3.99",
+  "0.4.0-rc.1",
+  "0.4.0",
+  "0.4.1",
+  "0.4.99",
 ];
 
 /** Versions it must reject, under plain AND includePrerelease. */
@@ -74,9 +79,12 @@ const MUST_REJECT = [
   // Older than the first 0.3 release we claim.
   "0.3.0-0",
   "0.3.0-alpha.1",
-  // The 0.4 line and beyond must stay out.
+  // Older than the first 0.4 release we claim.
   "0.4.0-0",
-  "0.4.0",
+  "0.4.0-alpha.1",
+  // The 0.5 line and beyond must stay out.
+  "0.5.0-0",
+  "0.5.0",
   "1.0.0",
 ];
 
@@ -121,7 +129,7 @@ describe("engines.dsh declares the host lines this plugin actually runs on", () 
 
   it("admits the 0.3 line through its rc and stable releases", () => {
     // The target host is 0.3.0-rc.1; its stable line and later patches are
-    // covered by the same arm, while the 0.4 fence stays closed.
+    // covered by the same arm.
     for (const version of ["0.3.0-rc.1", "0.3.0-rc.2", "0.3.0", "0.3.1", "0.3.99"]) {
       expect(
         semver.satisfies(version, RANGE, { includePrerelease: true }),
@@ -130,15 +138,28 @@ describe("engines.dsh declares the host lines this plugin actually runs on", () 
     }
   });
 
+  it("admits the 0.4 line from its first claimed prerelease rc.1", () => {
+    for (const version of ["0.4.0-rc.1", "0.4.0-rc.2", "0.4.0", "0.4.1", "0.4.99"]) {
+      expect(
+        semver.satisfies(version, RANGE, { includePrerelease: true }),
+        version,
+      ).toBe(true);
+    }
+    // The floor is rc.1, not "any 0.4 prerelease": 0.4.0-0 and alpha.1 were
+    // never verified against this plugin.
+    expect(semver.satisfies("0.4.0-0", RANGE, { includePrerelease: true })).toBe(false);
+    expect(semver.satisfies("0.4.0-alpha.1", RANGE, { includePrerelease: true })).toBe(false);
+  });
+
   it("keeps the next major line out even when prereleases are included", () => {
-    // `<0.4.0` alone would admit `0.4.0-0` under includePrerelease; the `-0`
-    // fence post is what closes that hole. Likewise `<0.3.0-0` would never
-    // admit the 0.3 rc line, so the range uses a separate 0.3 arm above it.
-    expect(semver.satisfies("0.4.0-0", ">=0.3.0-rc.1 <0.4.0", { includePrerelease: true })).toBe(
+    // `<0.5.0` alone would admit `0.5.0-0` under includePrerelease; the `-0`
+    // fence post is what closes that hole. Likewise `<0.4.0-0` would never
+    // admit the 0.4 rc line, so the range uses a separate 0.4 arm above it.
+    expect(semver.satisfies("0.5.0-0", ">=0.4.0-rc.1 <0.5.0", { includePrerelease: true })).toBe(
       true,
     );
     expect(
-      semver.satisfies("0.4.0-0", ">=0.3.0-rc.1 <0.4.0-0", { includePrerelease: true }),
+      semver.satisfies("0.5.0-0", ">=0.4.0-rc.1 <0.5.0-0", { includePrerelease: true }),
     ).toBe(false);
   });
 });
@@ -156,6 +177,7 @@ describe("@deepseek-ai/dsh peer mirrors the primary declaration", () => {
     expect(semver.satisfies("0.2.1-rc.2", PEER, { includePrerelease: true })).toBe(true);
     expect(semver.satisfies("0.2.2-rc.5", PEER, { includePrerelease: true })).toBe(true);
     expect(semver.satisfies("0.3.0-rc.1", PEER, { includePrerelease: true })).toBe(true);
+    expect(semver.satisfies("0.4.0-rc.1", PEER, { includePrerelease: true })).toBe(true);
   });
 
   it("is marked optional so installing it does not pull in the whole harness", () => {
@@ -180,7 +202,7 @@ describe("@deepseek-ai/dsh peer mirrors the primary declaration", () => {
     // Guard against the assumption that `optional: true` exempts the plugin:
     // a wrong range is rejected (and the bundle skipped) either way.
     expect(semver.satisfies("99.0.0", PEER, { includePrerelease: true })).toBe(false);
-    expect(semver.satisfies("0.4.0", PEER, { includePrerelease: true })).toBe(false);
+    expect(semver.satisfies("0.5.0", PEER, { includePrerelease: true })).toBe(false);
   });
 });
 
@@ -206,5 +228,6 @@ describe("PUBLISH.md documents the declaration that actually ships", () => {
   it("warns that both line fences need the -0 fence post", () => {
     expect(publishDoc).toContain("<0.3.0-0");
     expect(publishDoc).toContain("<0.4.0-0");
+    expect(publishDoc).toContain("<0.5.0-0");
   });
 });

@@ -208,6 +208,64 @@ describe("DshOps Agent Teams methods", () => {
     failure = new Error("disk full");
     await expect(ops.setTeamMode(fakeAgent, true)).resolves.toEqual({ kind: "error", message: "disk full" });
   });
+
+  it("saves the new-root default through the advertised agent-team settings row", async () => {
+    const update = vi.fn(async () => {});
+    const ops = new DshOps({
+      get: (name: string) => (name === "settings" ? { describe: () => [{ ns: "agent-team" }], update } : undefined),
+      on: () => () => {},
+    });
+    await expect(ops.saveTeamDefault(true)).resolves.toBe("saved");
+    expect(update).toHaveBeenCalledWith("agent-team", { defaultEnabled: true });
+    await expect(ops.saveTeamDefault(false)).resolves.toBe("saved");
+    expect(update).toHaveBeenLastCalledWith("agent-team", { defaultEnabled: false });
+  });
+
+  it("uses a profile-prefixed agent-team row when describe lists one", async () => {
+    const update = vi.fn(async () => {});
+    const ops = new DshOps({
+      get: (name: string) =>
+        name === "settings"
+          ? { describe: () => [{ ns: "some-other" }, { ns: "desktop:agent-team" }], update }
+          : undefined,
+      on: () => () => {},
+    });
+    await expect(ops.saveTeamDefault(true)).resolves.toBe("saved");
+    expect(update).toHaveBeenCalledWith("desktop:agent-team", { defaultEnabled: true });
+  });
+
+  it("does not write an unadvertised namespace and reports failures honestly", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const update = vi.fn(async () => {});
+    const unadvertised = new DshOps({
+      get: (name: string) =>
+        name === "settings" ? { describe: () => [{ ns: "some-other" }], update } : undefined,
+      on: () => () => {},
+    });
+    await expect(unadvertised.saveTeamDefault(true)).resolves.toBe("unsupported");
+    expect(update).not.toHaveBeenCalled();
+
+    const noDescribe = new DshOps({
+      get: (name: string) => (name === "settings" ? { update } : undefined),
+      on: () => () => {},
+    });
+    await expect(noDescribe.saveTeamDefault(true)).resolves.toBe("unsupported");
+    expect(update).not.toHaveBeenCalled();
+
+    const failing = new DshOps({
+      get: (name: string) =>
+        name === "settings"
+          ? {
+              describe: () => [{ ns: "agent-team" }],
+              update: async () => {
+                throw new Error("disk full");
+              },
+            }
+          : undefined,
+      on: () => () => {},
+    });
+    await expect(failing.saveTeamDefault(false)).resolves.toBe("failed");
+  });
 });
 
 // ─── Bridge end-to-end harness ──────────────────────────────────────────────
@@ -225,6 +283,11 @@ interface HarnessOptions {
   setEnabledError?: Error | null;
   tasks?: Array<{ status: string }>;
   nativeTeamHandler?: ReturnType<typeof vi.fn>;
+  /**
+   * DSH 0.4 settings service: `{}` advertises the `agent-team` namespace.
+   * Omitted → the pre-0.4 host without the live `defaultEnabled` field.
+   */
+  settings?: { ns?: string; updateError?: Error } | null;
 }
 
 function makeHarness(options: HarnessOptions = {}) {
@@ -342,6 +405,14 @@ function makeHarness(options: HarnessOptions = {}) {
     }),
   };
 
+  const settingsUpdate = vi.fn(async (_ns: string, _patch: unknown) => {
+    if (options.settings?.updateError) throw options.settings.updateError;
+  });
+  const settings = {
+    describe: () => [{ ns: options.settings?.ns ?? "agent-team" }],
+    update: settingsUpdate,
+  };
+
   const ctx = {
     get: (name: string): unknown => {
       if (name === "agents") return agents;
@@ -349,6 +420,7 @@ function makeHarness(options: HarnessOptions = {}) {
       if (name === "subagents") return options.hideSubagentsService ? undefined : { rootOf };
       if (name === "sessionProjections") return sessionProjections;
       if (name === "commands") return options.nativeTeamHandler ? commands : undefined;
+      if (name === "settings") return options.settings ? settings : undefined;
       return undefined;
     },
     on: () => () => {},
@@ -405,6 +477,7 @@ function makeHarness(options: HarnessOptions = {}) {
     create,
     rootOf,
     events,
+    settingsUpdate,
     isEnabledNow: () => enabled,
   };
 }
@@ -565,5 +638,71 @@ describe("/team through WeChat bridge", () => {
     expect(h.boundAgent.followup).toHaveBeenCalledTimes(1);
     await h.send("/raw off");
     expect(h.setEnabled).not.toHaveBeenCalled();
+  });
+
+  it("also saves the choice as the new-root default on DSH 0.4 (on / off / toggle)", async () => {
+    const h = makeHarness({ settings: {} });
+    const onReply = await h.send("/team on");
+    expect(h.settingsUpdate).toHaveBeenLastCalledWith("agent-team", { defaultEnabled: true });
+    expect(onReply).toContain("已设为新根会话的默认值");
+    await h.send("/team off");
+    expect(h.settingsUpdate).toHaveBeenLastCalledWith("agent-team", { defaultEnabled: false });
+    await h.send("/team toggle");
+    expect(h.settingsUpdate).toHaveBeenLastCalledWith("agent-team", { defaultEnabled: true });
+    expect(h.settingsUpdate).toHaveBeenCalledTimes(3);
+    // Status is a read: it must not write the default either.
+    await h.send("/team status");
+    expect(h.settingsUpdate).toHaveBeenCalledTimes(3);
+  });
+
+  it("saves the default even when the current session is already in that state", async () => {
+    const h = makeHarness({ initialEnabled: true, settings: {} });
+    const reply = await h.send("/team on");
+    expect(reply).toContain("已经是开启状态，未做更改");
+    expect(h.settingsUpdate).toHaveBeenCalledWith("agent-team", { defaultEnabled: true });
+    expect(reply).toContain("已设为新根会话的默认值");
+  });
+
+  it("keeps the current session's switch when saving the default fails, and says the default is unconfirmed", async () => {
+    const secret = "b".repeat(48);
+    const h = makeHarness({ settings: { updateError: new Error(`disk full key=${secret}`) } });
+    const reply = await h.send("/team on");
+    expect(reply).toContain("✅ 已开启智能体团队协作");
+    expect(reply).toContain("当前会话已切换，但无法确认新会话的默认值是否已保存");
+    expect(reply).not.toContain(secret);
+    expect(h.isEnabledNow()).toBe(true);
+    expect(h.events).toEqual([{ type: "team/mode", data: { enabled: true } }]);
+  });
+
+  it("never writes the default when the switch itself was refused or no session is bound", async () => {
+    const refused = makeHarness({ settings: {}, setEnabledError: new Error("flush failed") });
+    await refused.send("/team on");
+    expect(refused.settingsUpdate).not.toHaveBeenCalled();
+
+    const none = makeHarness({ settings: {}, noSession: true });
+    await none.send("/team on");
+    expect(none.settingsUpdate).not.toHaveBeenCalled();
+
+    const lead = makeHarness({ settings: {}, bindSubagent: true, hideSubagentsService: true });
+    await lead.send("/team on");
+    expect(lead.settingsUpdate).not.toHaveBeenCalled();
+  });
+
+  it("only writes the default when describe advertises the agent-team row (0.3 hosts stay silent)", async () => {
+    const oldHost = makeHarness({ settings: { ns: "some-other" } });
+    const reply = await oldHost.send("/team on");
+    expect(oldHost.settingsUpdate).not.toHaveBeenCalled();
+    expect(reply).not.toContain("默认值");
+
+    const noSettings = makeHarness({});
+    const plain = await noSettings.send("/team on");
+    expect(plain).not.toContain("默认值");
+  });
+
+  it("uses a profile-prefixed agent-team namespace if that is the advertised row", async () => {
+    const h = makeHarness({ settings: { ns: "desktop:agent-team" } });
+    const reply = await h.send("/team off");
+    expect(h.settingsUpdate).toHaveBeenCalledWith("desktop:agent-team", { defaultEnabled: false });
+    expect(reply).toContain("已设为新根会话的默认值");
   });
 });

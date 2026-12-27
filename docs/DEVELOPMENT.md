@@ -365,15 +365,22 @@ bash scripts/ci-local.sh    # Linux / macOS / Windows 的 WSL 里都可用
 
 ## 宿主版本兼容
 
-当前版本针对 **DeepSeek Harness `>=0.2.1-0 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0`** 的宿主 API；仓库本身不依赖任何 `@deepseek-ai/dsh-*` 运行时包（`peerDependencies` 里的 `@deepseek-ai/dsh` 是**宿主契约声明**，不是依赖，并已标 `optional` 以免安装时把整个 harness 拖进 profile）。宿主版本要求写了两处、值完全一致：
+当前版本针对 **DeepSeek Harness `>=0.2.1-0 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0 || >=0.4.0-rc.1 <0.5.0-0`** 的宿主 API；仓库本身不依赖任何 `@deepseek-ai/dsh-*` 运行时包（`peerDependencies` 里的 `@deepseek-ai/dsh` 是**宿主契约声明**，不是依赖，并已标 `optional` 以免安装时把整个 harness 拖进 profile）。宿主版本要求写了两处、值完全一致：
 
 - `engines.dsh` —— **宿主门禁优先项**。DSH 0.3 的 `evaluatePluginCompatibility` 先读它；存在时**单独决定**、不再看 peer。插件市场 `dshmarket` 也读它（顶层 `engines.dsh` 优先于嵌套 `dsh.engines.dsh`），并以 `{ includePrerelease: true }` 求值。
 - `peerDependencies["@deepseek-ai/dsh"]` —— **兜底**。仅在缺少 `engines.dsh` 时，宿主才用 peer 规则判定；不匹配同样会让整个 `dsh-wechat` bundle 被跳过（`profile.ts` 抛错 → `skippedBundles`，并在每次启动时向 stderr 写一行 `skipping profile bundle`）。
   - 该 peer 必须同时标 `peerDependenciesMeta.optional`。实测（`pnpm pack` 后 tarball 安装）：不加 `optional` 会**安装失败**（`exit=1`）——peer 被当成真实依赖解析，`@deepseek-ai/dsh` 元包带几十条 dependencies，会拉进整棵依赖树。加 `optional` 后安装正常；宿主门禁**不读** `peerDependenciesMeta`，所以强制力不受影响。
 
-范围按 0.2 / 0.3 两条线分开表达：`>=0.2.1-0 <0.3.0-0` 放行全部 0.2.x 前发布版，`>=0.3.0-rc.1 <0.4.0-0` 放行 0.3.x（含 rc）。不能用 `<0.3.0-0` 再包住 0.3——它会把 `0.3.0-rc.1` 也挡掉。`tests/host-line.test.ts` 用真实 `semver` 把这张准入/拒绝矩阵与两处声明的一致性钉死。
+范围按 0.2 / 0.3 / 0.4 三条线分开表达：`>=0.2.1-0 <0.3.0-0` 放行全部 0.2.x 前发布版，`>=0.3.0-rc.1 <0.4.0-0` 放行 0.3.x，`>=0.4.0-rc.1 <0.5.0-0` 放行 0.4.x（0.4 的第一条前发布线是 rc.1，更早的 0.4.0-0 / alpha.1 不放行）。不能用 `<0.3.0-0` 再包住 0.3——它会把 `0.3.0-rc.1` 也挡掉。`tests/host-line.test.ts` 用真实 `semver` 把这张准入/拒绝矩阵与两处声明的一致性钉死。
 
 > **与生态另一种写法的对比**：`@anysearch/anysearch-dsh` 不写 `engines.dsh`，而是对**具体子包**声明 `peerDependencies`（`@deepseek-ai/dsh-tools`、`@deepseek-ai/dsh-web` 等）且大多用 `"*"`，其 `docs/dsh-compatibility.md` 明确说这是「默认放行新 DSH 版本、矩阵只记录已验证版本而非安装白名单」。两者取舍不同：`"*"` 换来「新宿主版本无需改 manifest」，代价是**放弃版本防护**（`*` 连 `99.0.0` 都放行）；本仓选择精确区间，代价是 DSH 大版本升级时要主动更新声明。注意 anysearch 那套用 `"*"` 无法照搬到一个元包 peer 上——`@deepseek-ai/dsh` 是聚合包，解析它就会拉整棵依赖树。
+
+### 0.4 的适配点
+
+- **工作区目录改由环境提供。** DSH 0.4.0-rc.1 移除了 `Workspace.path`：工作区通过 `defaultEnvironmentId` 指向一个环境，主目录由 `workspaceRegistry.environments.mainDirectory(id)` 报告，`environments.get(id).resources` 是它全部目录。插件不直接读 `Workspace.path`：`DshOps.workspaceMainDirectory()` / `workspaceDirectories()` 读 0.4 的环境，老宿主回退到 `path`。`/workspace` 列表与当前标记、`/workspace switch` 恢复、跨会话通知收件人、`send_wechat` 的发送根目录都走这两个方法。0.4 的会话归属以 `workspaceRegistry.resolveBySession()` / `sessionIds` 为准（不再由 cwd 推导）：`attachToWorkspace` 对已归属的会话直接返回，不再重复 `attachSession`。
+- **`/team` 同时保存新会话默认值。** DSH 0.4.0-alpha.2 起，GUI 的智能体团队协作开关会写 `agent-team.defaultEnabled`。`/team on|off|toggle` 在 `setEnabled` 成功后也用 `settings.update` 写同一个设置项（`DshOps.saveTeamDefault`），并在回复里说明是否已保存；0.4 的 `settings.describe()` 能列出 `agent-team` 才写。0.3 宿主的 describe 里没有这一项（该字段当时不是 volatile 设置），插件不写、也不提示。
+- **`/fork` 只取已存储的截点。** DSH 0.3.0-rc.2 起 `session.fork` 拒绝指向冷读内存补出的 `interrupted` 结束事件的 `atSeq`。`sessionLogRecords` 优先用 `sessionQuery.observeSession()` 的 `persistedEventCount` 区分已存储事件与内存 closer：对中断轮次，`SessionTurn.endSeq` 取最后一个已存储事件的 seq（子会话以 `forked` 结束该轮），并标记 `interrupted`；老宿主没有 `observeSession` 时退回 `readSession` 的原有行为。
+- **事件面复核。** 0.4.0-rc.1 移除了 `agent/request-error`（改为 `agent/request-finish`），本插件没有监听它；监听的 `session/event`、`agent/assistant-stream`、`session/disposed`、`agent/status`、`agent/error`、`agent/request`、`approval/request`、`user-questions/request` 的载荷在 0.4.0-rc.1 仍保持兼容。`settings.section` 的客户端 slot 注册、`webServer.register` 的自身路由、`sessionQuery` 读面也都未变。
 
 ### 0.2.2 的模型路由边界
 

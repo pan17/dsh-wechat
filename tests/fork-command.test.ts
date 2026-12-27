@@ -385,6 +385,88 @@ describe("readSessionTurns folds turns like the GUI rail", () => {
   });
 });
 
+describe("stored-only fork boundaries (DSH 0.3.0-rc.2+)", () => {
+  /**
+   * A cold reader balances a crashed tail turn by appending an in-memory
+   * `interrupted` turn/end (seq 13 here, past the 13 stored events 0…12).
+   * The host refuses that seq as an `atSeq` — the cut must be a stored one.
+   */
+  const COLD_EVENTS: Ev[] = [...THREE_TURNS, turnEnd(13, 3, "interrupted")];
+
+  function makeColdOps(observation: Record<string, unknown>) {
+    const observeSession = vi.fn(async () => observation);
+    const readSession = vi.fn(async () => ({ events: COLD_EVENTS }));
+    const ctx = {
+      get: (name: string) => (name === "sessionQuery" ? { observeSession, readSession } : undefined),
+      on: () => () => {},
+    };
+    return { ops: new DshOps(ctx as never), observeSession, readSession };
+  }
+
+  it("cuts a cold-read interrupted turn at the last STORED seq, not the in-memory closer", async () => {
+    const dispose = vi.fn();
+    const { ops, observeSession, readSession } = makeColdOps({
+      events: COLD_EVENTS,
+      persistedEventCount: 13,
+      dispose,
+    });
+    const turns = await ops.readSessionTurns("session-cold");
+    expect(turns).toHaveLength(3);
+    expect(turns[2]).toMatchObject({ turn: 3, endSeq: 12, interrupted: true });
+    expect(observeSession).toHaveBeenCalledWith("session-cold", { projectionMode: "none" });
+    expect(readSession).not.toHaveBeenCalled();
+    expect(dispose).toHaveBeenCalledTimes(1);
+  });
+
+  it("releases the observation lease through Symbol.dispose (the host's Disposable shape)", async () => {
+    const release = vi.fn();
+    const observation: Record<PropertyKey, unknown> = {
+      events: COLD_EVENTS,
+      persistedEventCount: 13,
+    };
+    observation[Symbol.dispose] = release;
+    const { ops } = makeColdOps(observation as unknown as Record<string, unknown>);
+    const turns = await ops.readSessionTurns("session-cold");
+    expect(turns[2]).toMatchObject({ endSeq: 12, interrupted: true });
+    expect(release).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a stored interrupted turn/end as the boundary once the session was resumed", async () => {
+    const { ops } = makeColdOps({ events: COLD_EVENTS, persistedEventCount: 14 });
+    const turns = await ops.readSessionTurns("session-cold");
+    expect(turns[2]).toMatchObject({ endSeq: 13 });
+    expect(turns[2]!.interrupted).toBeUndefined();
+  });
+
+  it("treats a live observation (no persistedEventCount) as fully stored", async () => {
+    const { ops } = makeColdOps({ events: COLD_EVENTS });
+    const turns = await ops.readSessionTurns("session-cold");
+    expect(turns[2]).toMatchObject({ endSeq: 13 });
+    expect(turns[2]!.interrupted).toBeUndefined();
+  });
+
+  it("falls back to readSession when observeSession is absent or rejects", async () => {
+    const ctx = {
+      get: (name: string) => {
+        if (name === "agents") return { get: () => undefined };
+        if (name === "sessionQuery") {
+          return {
+            readSession: async () => ({ events: COLD_EVENTS }),
+            observeSession: async () => {
+              throw new Error("observation failed");
+            },
+          };
+        }
+        return undefined;
+      },
+      on: () => () => {},
+    };
+    const turns = await new DshOps(ctx as never).readSessionTurns("session-cold");
+    // Without a persisted boundary the old reading is preserved verbatim.
+    expect(turns[2]).toMatchObject({ endSeq: 13 });
+  });
+});
+
 // ─── Rendering ──────────────────────────────────────────────────────────────
 
 function view(turn: number, prompt: string, reply: string, endSeq?: number): TurnView & { turn: number } {
@@ -447,6 +529,15 @@ describe("renderForkList", () => {
     expect(text).toContain("（无回复）");
   });
 
+  it("labels a cold-read interrupted turn as 已中断 and still offers it as the fork example", () => {
+    const text = renderForkList([
+      view(1, "问", "答", 5),
+      { ...view(2, "继续", "", 12), interrupted: true },
+    ]);
+    expect(text).toContain("2. 👤 继续 → 🤖 （已中断）");
+    expect(text).toContain("从那轮分叉: /fork switch 2");
+  });
+
   it("never prints an unusable hint for an empty list", () => {
     const text = renderForkList([]);
     expect(text).toContain("还没有已记录的轮次");
@@ -503,6 +594,12 @@ describe("renderForkDetail", () => {
     expect(text).toContain("（这一轮没有文字提示词）");
     expect(text).toContain("（这一轮没有文字回复）");
   });
+
+  it("shows a cold-read interrupted turn as forkable at its stored boundary", () => {
+    const text = renderForkDetail({ prompt: "继续", reply: "", endSeq: 12, interrupted: true }, 2);
+    expect(text).toContain("（这一轮已中断，没有文字回复）");
+    expect(text).toContain("从那轮分叉: /fork switch 2");
+  });
 });
 
 // ─── Bridge integration ─────────────────────────────────────────────────────
@@ -547,6 +644,10 @@ function makeBridge(opts: {
   title?: string;
   fork?: (request: { sessionId: string; atSeq?: number }) => Promise<{ sessionId: string }>;
   rename?: (request: { sessionId: string; title: string }) => Promise<{ title: string }>;
+  /** DSH 0.3+ cold observation surface (observeSession with persistedEventCount). */
+  sessionQuery?: unknown;
+  /** Simulate a cold source: `agents.get(SRC_ID)` finds no live agent. */
+  coldSource?: boolean;
 }) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wx-fork-"));
   const source = makeAgent(SRC_ID, opts.events ?? THREE_TURNS, opts.title ?? "部署脚本");
@@ -556,13 +657,15 @@ function makeBridge(opts: {
   const agentsService = {
     create: async () => ({ agent: child }),
     resume: async () => ({ agent: child }),
-    get: (id: string) => (id === SRC_ID ? source : id === CHILD_ID ? child : undefined),
+    get: (id: string) =>
+      opts.coldSource ? undefined : id === SRC_ID ? source : id === CHILD_ID ? child : undefined,
     list: () => [source, child],
   };
   const ctx = {
     get: (name: string) => {
       if (name === "agents") return agentsService;
       if (name === "sessionController") return { fork, rename };
+      if (name === "sessionQuery") return opts.sessionQuery;
       return undefined;
     },
     on: () => () => {},
@@ -653,6 +756,23 @@ describe("/fork in the bridge", () => {
     expect(lastReply()).toContain("第 3 轮还在进行中");
     expect(fork).not.toHaveBeenCalled();
     expect(state.getUser("u1")?.sessionId).toBe(SRC_ID);
+  });
+
+  it("forks a cold-read interrupted turn at its last STORED seq, not the synthetic closer", async () => {
+    const coldEvents: Ev[] = [...THREE_TURNS, turnEnd(13, 3, "interrupted")];
+    const sessionQuery = {
+      observeSession: vi.fn(async () => ({
+        events: coldEvents,
+        persistedEventCount: 13,
+        dispose: vi.fn(),
+      })),
+    };
+    const { bridge, fork, state } = makeBridge({ coldSource: true, sessionQuery });
+    await asInbound(bridge).handleMessage(textMessage("/fork switch 3"));
+    expect(fork).toHaveBeenCalledTimes(1);
+    expect(fork.mock.calls[0]![0]).toEqual({ sessionId: SRC_ID, atSeq: 12 });
+    expect(state.getUser("u1")?.sessionId).toBe(CHILD_ID);
+    expect(lastReply()).toContain("已从第 3 轮分叉");
   });
 
   it("leaves the binding untouched when the host refuses", async () => {
