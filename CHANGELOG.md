@@ -5,6 +5,8 @@
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-27
+
 ### Changed
 
 - **兼容 DeepSeek Harness 0.4.0-rc.1。** `engines.dsh` 与 `@deepseek-ai/dsh` peer 都扩到 0.2 / 0.3 / 0.4 三条线：`>=0.2.1-0 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0 || >=0.4.0-rc.1 <0.5.0-0`。
