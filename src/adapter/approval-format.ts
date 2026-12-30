@@ -32,8 +32,24 @@ const MAX_MESSAGE_LEN = 500;
 /** Soft cap on the full card size; headroom under WeChat's 2000-char limit. */
 const MAX_CARD_LEN = 1800;
 
+export interface FormatApprovalCardOptions {
+  /** True when the card belongs to a session other than the user's current one. */
+  crossSession?: boolean;
+}
+
+/** True when the reply is a bare exact approval keyword/index (`1`, `2`, `once`, `reject`). */
+export function isExactBareApprovalReply(value: string): boolean {
+  const lower = value.trim().toLowerCase();
+  return lower === "1" || lower === "2" || lower === "once" || lower === "reject";
+}
+
 /** Render one approval frame as a WeChat-friendly card (GUI-equivalent info). */
-export function formatApprovalCard(entry: PendingApprovalCard, index?: number, total?: number): string {
+export function formatApprovalCard(
+  entry: PendingApprovalCard,
+  index?: number,
+  total?: number,
+  options?: FormatApprovalCardOptions,
+): string {
   const lines: string[] = [];
   const header =
     index !== undefined && total !== undefined && total > 1
@@ -60,6 +76,9 @@ export function formatApprovalCard(entry: PendingApprovalCard, index?: number, t
     lines.push(`💡 当前有 ${total} 张权限卡待处理。可发送：`);
     lines.push(`  • P${index}=1 P${nextIndex(index)}=2 …  — 分别指定（跨会话必须用此格式）`);
     lines.push(`  • 1 | 2        — 仅当全部卡来自同一会话时对全部生效`);
+  } else if (options?.crossSession) {
+    const slot = index ?? 1;
+    lines.push(`回复 P${slot}=1 允许 / P${slot}=2 拒绝；关闭 P${slot}=/rq`);
   } else {
     lines.push("回复：1 或 2；关闭：/rq");
   }
