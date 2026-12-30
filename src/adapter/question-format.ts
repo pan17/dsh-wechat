@@ -47,12 +47,18 @@ export interface ParseResult {
  * message. The output stays within the 4000-char WeChat chunk limit and
  * uses emoji + indentation for visual structure.
  */
+export interface FormatQuestionOptions {
+  /** 1-based P{n} card index when the question card belongs to another session. */
+  crossSessionIndex?: number;
+}
+
 export function formatQuestionForWeChat(
   items: ReadonlyArray<AskUserQuestionItem>,
+  options?: FormatQuestionOptions,
 ): string {
   if (items.length === 0) return "";
-  if (items.length === 1) return formatSingle(items[0]!);
-  return formatMulti(items);
+  if (items.length === 1) return formatSingle(items[0]!, options?.crossSessionIndex);
+  return formatMulti(items, options?.crossSessionIndex);
 }
 
 // ─── Public: parse ───
@@ -103,7 +109,7 @@ export function parseQuestionReply(
 
 // ─── Internal: format helpers ───
 
-function formatSingle(q: AskUserQuestionItem): string {
+function formatSingle(q: AskUserQuestionItem, crossSessionIndex?: number): string {
   const lines: string[] = [];
   lines.push(`❓ [${q.header ?? "提问"}]`);
   lines.push(q.question);
@@ -111,11 +117,11 @@ function formatSingle(q: AskUserQuestionItem): string {
   lines.push("");
   appendOptions(lines, q);
   lines.push("");
-  lines.push(buildHint(q));
+  lines.push(buildHint(q, crossSessionIndex));
   return lines.join("\n");
 }
 
-function formatMulti(items: ReadonlyArray<AskUserQuestionItem>): string {
+function formatMulti(items: ReadonlyArray<AskUserQuestionItem>, crossSessionIndex?: number): string {
   const total = items.length;
   const lines: string[] = [];
   for (let i = 0; i < total; i++) {
@@ -128,7 +134,7 @@ function formatMulti(items: ReadonlyArray<AskUserQuestionItem>): string {
     if (i < total - 1) lines.push("");
   }
   lines.push("");
-  lines.push(buildMultiHint(items));
+  lines.push(buildMultiHint(items, crossSessionIndex));
   return lines.join("\n");
 }
 
@@ -145,7 +151,15 @@ function appendOptions(lines: string[], q: AskUserQuestionItem): void {
   }
 }
 
-function buildHint(q: AskUserQuestionItem): string {
+function buildHint(q: AskUserQuestionItem, crossSessionIndex?: number): string {
+  if (crossSessionIndex !== undefined) {
+    const n = crossSessionIndex;
+    const base =
+      (q.options?.length ?? 0) === 0
+        ? `💡 请用 P${n}=你的答案 回复本卡。`
+        : `💡 请用 P${n}=选项编号 回复本卡（如 P${n}=1），多选可用 P${n}=1, 3，也可以直接写文字。`;
+    return base + `\n   跳过：发送 \`P${n}=/rq\` 关闭此卡。`;
+  }
   const base =
     (q.options?.length ?? 0) === 0
       ? "💡 直接回复你的答案。"
@@ -153,7 +167,7 @@ function buildHint(q: AskUserQuestionItem): string {
   return base + "\n   跳过：发送 `/rq` 关闭当前会话此卡。";
 }
 
-function buildMultiHint(items: ReadonlyArray<AskUserQuestionItem>): string {
+function buildMultiHint(items: ReadonlyArray<AskUserQuestionItem>, crossSessionIndex?: number): string {
   const lines: string[] = [
     "💡 回复格式：选选项用 Q{n}={值}，自定义用 Q{n}-{文字}（空格分隔，顺序不限）：",
   ];
@@ -167,7 +181,12 @@ function buildMultiHint(items: ReadonlyArray<AskUserQuestionItem>): string {
   }
   lines.push("   标记两侧空格可忽略：Q1 = 1、Q1 =1、Q1= 1 都可以。");
   lines.push("");
-  lines.push("   跳过：发送 `/rq` 关闭当前会话的卡。");
+  if (crossSessionIndex !== undefined) {
+    lines.push(`   跨会话回复请在最前面加 P${crossSessionIndex}=，例如 P${crossSessionIndex}=Q1=1 Q2=2。`);
+    lines.push(`   跳过：发送 \`P${crossSessionIndex}=/rq\` 关闭此卡。`);
+  } else {
+    lines.push("   跳过：发送 `/rq` 关闭当前会话的卡。");
+  }
   lines.push("");
   lines.push("   简写（按顺序）：1 --- 2 --- 3");
   return lines.join("\n");

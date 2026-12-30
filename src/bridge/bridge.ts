@@ -34,7 +34,7 @@ import { formatForWeChat } from "../adapter/outbound.js";
 import { ExecutionProcess } from "../adapter/process-format.js";
 import type { AssistantStreamFrame, OutputContentBlock, ToolCallData, ToolResultData } from "../dsh/types.js";
 import { formatQuestionForWeChat, parseQuestionReply, buildAnswer } from "../adapter/question-format.js";
-import { formatApprovalCard, parseApprovalReply } from "../adapter/approval-format.js";
+import { formatApprovalCard, isExactBareApprovalReply, parseApprovalReply } from "../adapter/approval-format.js";
 import { AgentStore, type BridgeContext, type SessionReplaceReason } from "../dsh/sessions.js";
 import { DshOps } from "../dsh/ops.js";
 import type {
@@ -2077,7 +2077,17 @@ export class WeChatDSHBridge {
       return;
     }
 
-    if (!bypassCard && approvals.length > 0 && (pn !== null || current.approvals.length > 0)) {
+    const loneCrossApproval =
+      approvals.length === 1 &&
+      questions.length === 0 &&
+      current.approvals.length === 0 &&
+      current.questions.length === 0;
+
+    if (
+      !bypassCard &&
+      approvals.length > 0 &&
+      (pn !== null || current.approvals.length > 0 || (loneCrossApproval && text !== null && isExactBareApprovalReply(text)))
+    ) {
       if (text === null || text === "") {
         await this.sendReply(userId, `⚠️ 当前有权限卡待处理。回复 1（允许一次）/ 2（拒绝）；其它会话用 P1=1；关闭用 /rq（当前会话）或 P1=/rq。`);
         return;
@@ -3924,10 +3934,11 @@ export class WeChatDSHBridge {
     const context = await this.sessionContextLabel(card.sessionId);
     const { index, total } = this.pnOfCard(userId, "approval", card.rpcId);
     const currentId = this.state.getUser(userId)?.sessionId;
-    const note = currentId && card.sessionId === currentId
-      ? ""
-      : `\n\n（❗来自其他会话 — 回复 P${index}=1 允许 / P${index}=2 拒绝；P${index}=/rq 关闭此卡。直接打字会发给当前会话。）`;
-    await this.sendReply(userId, `${context}\n${formatApprovalCard(card, index, total)}${note}`);
+    const isCrossSession = !(currentId && card.sessionId === currentId);
+    const note = isCrossSession
+      ? `\n\n（❗来自其他会话 — 回复 P${index}=1 允许 / P${index}=2 拒绝；P${index}=/rq 关闭此卡。直接打字会发给当前会话。）`
+      : "";
+    await this.sendReply(userId, `${context}\n${formatApprovalCard(card, index, total, { crossSession: isCrossSession })}${note}`);
   }
 
   /**
@@ -3945,13 +3956,15 @@ export class WeChatDSHBridge {
     const { index, total } = this.pnOfCard(userId, "question", card.rpcId);
     const header = total > 1 ? `❓ 提问卡 ${index}/${total}` : "❓ 提问";
     const currentId = this.state.getUser(userId)?.sessionId;
-    const foreign = currentId && card.sessionId !== currentId
+    const isForeign = Boolean(currentId && card.sessionId !== currentId);
+    const foreign = isForeign
       ? `\n\n（❗来自其他会话 — 回复 P${index}=… 指定本卡，例如 P${index}=1；P${index}=/rq 关闭此卡。直接打字会发给当前会话。）`
       : "";
     const tip = !foreign && total > 1
       ? `\n\n此卡编号 P${index}：回复 P${index}=… 指定本卡；P${index}=/rq 关闭此卡。`
       : "";
-    await this.sendReply(userId, `${header}\n${context}\n${formatQuestionForWeChat(questions)}${foreign}${tip}`);
+    const formatted = formatQuestionForWeChat(questions, isForeign ? { crossSessionIndex: index } : undefined);
+    await this.sendReply(userId, `${header}\n${context}\n${formatted}${foreign}${tip}`);
   }
 
   /**
@@ -4324,6 +4337,11 @@ export class WeChatDSHBridge {
       const currentId = this.state.getUser(userId)?.sessionId;
       const local = currentId ? list.filter((c) => c.sessionId === currentId) : [];
       if (local.length === 0) {
+        if (list.length === 1 && isExactBareApprovalReply(text)) {
+          const { decisions, warnings } = parseApprovalReply(text, list);
+          await this.applyApprovalDecisions(userId, list, decisions, warnings, indices);
+          return;
+        }
         await this.sendReply(userId, `⚠️ 其它会话的权限卡请用 P1=1 / P2=2 指定编号；关闭用 P1=/rq。直接打字会发给当前会话。`);
         return;
       }
@@ -4512,6 +4530,12 @@ export class WeChatDSHBridge {
   private async rejectCurrentSessionCards(userId: string): Promise<void> {
     const { approvals, questions } = this.pendingCardsForCurrentSession(userId);
     if (approvals.length === 0 && questions.length === 0) {
+      const allApprovals = this.answerableApprovals(userId);
+      const allQuestions = this.answerableQuestions(userId);
+      if (allApprovals.length === 1 && allQuestions.length === 0) {
+        await this.rejectOneApproval(userId, allApprovals[0]!, 1);
+        return;
+      }
       await this.sendReply(userId, "✅ 当前会话没有待处理卡片。");
       return;
     }
