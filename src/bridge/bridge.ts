@@ -3147,7 +3147,7 @@ export class WeChatDSHBridge {
           if (!this.notifyTaskEventsEnabled()) continue;
           const ctx = await this.sessionContextLabel(sessionId);
           const suffix = this.previewSuffix(sessionId);
-          const body = ctx + "\n✅ 任务已完成" + suffix + "\n👉 发送 /session switch <编号> 切换查看。";
+          const body = ctx + "\n✅ 任务已完成" + suffix + "\n👉 发送 /s list 查询编号，再发送 /s switch <编号> 切换查看。";
           const holdMode = this.isMinimal();
           // The immediate path must confirm reachability BEFORE claiming the
           // dedupe slot: marking while unreachable and then bailing out would
@@ -4193,7 +4193,7 @@ export class WeChatDSHBridge {
     if (recipients.length === 0) return;
     const context = await this.sessionContextLabel(sessionId);
     const previewSuffix = this.previewSuffix(sessionId);
-    const body = context + "\n✅ 任务已完成" + previewSuffix + "\n👉 发送 /session switch <编号> 切换查看。";
+    const body = context + "\n✅ 任务已完成" + previewSuffix + "\n👉 发送 /s list 查询编号，再发送 /s switch <编号> 切换查看。";
     for (const user of recipients) {
       if (user.sessionId === sessionId) continue;
       if (!this.notifyTaskEventsEnabled()) continue;
@@ -4226,7 +4226,7 @@ export class WeChatDSHBridge {
     // Same reasoning as the bound-user path: exception text is the one
     // outbound body that routinely carries credentials, so it is masked.
     const msg = maskSecrets(String(error)).slice(0, 200);
-    const body = context + "\n⚠️ 任务报错: " + msg + "\n发送 /session switch <编号> 查看。";
+    const body = context + "\n⚠️ 任务报错: " + msg + "\n发送 /s list 查询编号，再发送 /s switch <编号> 查看。";
     for (const user of recipients) {
       if (user.sessionId === sessionId) continue;
       if (!this.notifyTaskEventsEnabled()) continue;

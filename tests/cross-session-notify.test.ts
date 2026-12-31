@@ -208,7 +208,8 @@ describe("cross-session gates: cards off, tasks on", () => {
     expect(cross).toHaveLength(1);
     expect(cross[0]).toContain("📂");
     expect(cross[0]).toContain("后台任务");
-    expect(cross[0]).toContain("/session switch");
+    expect(cross[0]).toContain("/s list 查询编号");
+    expect(cross[0]).toContain("/s switch <编号>");
   });
 
   it("non-current error produces one notice", async () => {
@@ -216,7 +217,10 @@ describe("cross-session gates: cards off, tasks on", () => {
     bridge.handleAgentError("sess-B", new Error("boom error"));
     await flushTicks();
     const texts = sendTextMessage.mock.calls.map((c: any) => c[1] as string);
-    expect(texts.some((t: string) => t.includes("任务报错") && t.includes("后台任务"))).toBe(true);
+    const error = texts.find((t: string) => t.includes("任务报错") && t.includes("后台任务"));
+    expect(error).toBeDefined();
+    expect(error).toContain("/s list 查询编号");
+    expect(error).toContain("/s switch <编号>");
   });
 
   it("non-current card stays silent while cards are off (but pending kept)", async () => {
@@ -834,7 +838,8 @@ describe("notifyTaskFullReply — full answer vs tail summary", () => {
     // Still a completion notice: the session label and the pointer survive.
     expect(notice).toContain("📂");
     expect(notice).toContain("✅ 任务已完成");
-    expect(notice).toContain("/session switch");
+    expect(notice).toContain("/s list 查询编号");
+    expect(notice).toContain("/s switch <编号>");
   });
 
   it("on: a 2000-char answer is carried whole, not truncated to the tail", async () => {
