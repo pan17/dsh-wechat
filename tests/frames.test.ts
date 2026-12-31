@@ -613,14 +613,14 @@ describe("WeChat-answer receipts", () => {
     return sendTextMessage.mock.calls.map((c) => String(c[1]));
   }
 
-  it("replying 1 to an approval card confirms it with the card's P number", async () => {
+  it("replying 1 to a current-session approval card confirms it without a P number", async () => {
     const anyBridge = bridge as unknown as { handleMuxFrame(f: unknown): void };
     anyBridge.handleMuxFrame(approvalFrame("a-rpc", "a-1", "pwsh"));
     captureApprovalOutcomes(bridge);
     await (bridge as unknown as { handleApprovalReply(u: string, t: string): Promise<void> })
       .handleApprovalReply("u1", "1");
     await settle();
-    expect(sentTexts()).toContain("✅ 已允许权限卡 P1（pwsh）。");
+    expect(sentTexts()).toContain("✅ 已允许（pwsh）。");
   });
 
   it("replying 2 to an approval card confirms the rejection", async () => {
@@ -630,17 +630,17 @@ describe("WeChat-answer receipts", () => {
     await (bridge as unknown as { handleApprovalReply(u: string, t: string): Promise<void> })
       .handleApprovalReply("u1", "2");
     await settle();
-    expect(sentTexts()).toContain("⛔ 已拒绝权限卡 P1（bash）。");
+    expect(sentTexts()).toContain("⛔ 已拒绝（bash）。");
   });
 
-  it("answering a question card confirms it with the card's P number", async () => {
+  it("answering a current-session question card confirms it without a P number", async () => {
     const anyBridge = bridge as unknown as { handleMuxFrame(f: unknown): void };
     anyBridge.handleMuxFrame(questionFrame("q-rpc"));
     captureQuestionAnswers(bridge);
     await (bridge as unknown as { handleQuestionReply(u: string, t: string): Promise<void> })
       .handleQuestionReply("u1", "2");
     await settle();
-    expect(sentTexts()).toContain("✅ 已回复提问卡 P1。");
+    expect(sentTexts()).toContain("✅ 已回复提问卡。");
   });
 
   it("a P1=/P2= batch confirms each card with the number the user typed", async () => {
@@ -696,4 +696,3 @@ describe("WeChat-answer receipts", () => {
     expect(texts.some((t) => t.includes("已回复提问卡"))).toBe(false);
   });
 });
-

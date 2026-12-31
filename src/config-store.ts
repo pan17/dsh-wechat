@@ -26,6 +26,7 @@ export type EditableConfig = Pick<
   | "cwd"
   | "textChunkLimit"
   | "crossSessionNotify"
+  | "crossSessionBareReply"
   | "notifyTaskEvents"
   | "notifyTaskFullReply"
   | "workSteps"
@@ -56,6 +57,7 @@ export const EDITABLE_KEYS: Array<keyof EditableConfig> = [
   "cwd",
   "textChunkLimit",
   "crossSessionNotify",
+  "crossSessionBareReply",
   "notifyTaskEvents",
   "notifyTaskFullReply",
   "workSteps",
@@ -83,6 +85,7 @@ export const EDITABLE_KEYS: Array<keyof EditableConfig> = [
 const BOOLEAN_KEYS: ReadonlySet<string> = new Set([
   "surfacePromptEnabled",
   "crossSessionNotify",
+  "crossSessionBareReply",
   "notifyTaskEvents",
   "notifyTaskFullReply",
   "allowRemotePermissionEscalation",
@@ -130,10 +133,34 @@ const ENUM_KEYS: ReadonlyMap<string, ReadonlySet<string>> = new Map<string, Read
 export class ConfigStore {
   private readonly filePath: string;
   private overrides: Partial<EditableConfig> = {};
+  /** `mtimeMs:size` of the file as last read/written, to spot external saves. */
+  private fileStamp: string | null = null;
 
   constructor(storageDir: string) {
     this.filePath = path.join(storageDir, "config.json");
     this.overrides = this.load();
+    this.fileStamp = this.currentStamp();
+  }
+
+  private currentStamp(): string | null {
+    try {
+      const stat = fs.statSync(this.filePath);
+      return `${stat.mtimeMs}:${stat.size}`;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Another ConfigStore (or a hand edit) may have saved config.json after this
+   * instance loaded it. Reload only when the file stamp changed so a long-lived
+   * bridge never keeps serving a stale switch value after a plugin reload.
+   */
+  private refresh(): void {
+    const stamp = this.currentStamp();
+    if (stamp === this.fileStamp) return;
+    this.overrides = this.load();
+    this.fileStamp = stamp;
   }
 
   private load(): Partial<EditableConfig> {
@@ -216,6 +243,7 @@ export class ConfigStore {
 
   /** Resolve the effective config: composition defaults overridden by stored values. */
   resolve(base: WeChatDSHConfig): WeChatDSHConfig {
+    this.refresh();
     const out: WeChatDSHConfig = { ...base };
     for (const key of EDITABLE_KEYS) {
       const value = this.overrides[key];
@@ -247,11 +275,13 @@ export class ConfigStore {
       (this.overrides as Record<string, unknown>)[key] = value;
     }
     this.save();
+    this.fileStamp = this.currentStamp();
     return { ...this.overrides };
   }
 
   /** The raw stored overrides (for display in the settings page). */
   stored(): Partial<EditableConfig> {
+    this.refresh();
     return { ...this.overrides };
   }
 }

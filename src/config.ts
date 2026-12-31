@@ -21,6 +21,15 @@ export interface WeChatDSHConfig {
   /** Cross-session decision push (full permission/question cards of non-current sessions). Default off. */
   crossSessionNotify: boolean;
   /**
+   * 单张跨会话卡直接回复（默认关闭）。
+   *
+   * 打开后，当微信里只剩这一张可应答卡且它来自其他会话时，卡片会提示
+   * 可直接回复：权限卡回 `1`/`2`，提问卡直接答，`/rq` 关闭。一旦当前会话
+   * 或别的会话又来了卡，这张卡立即改为需要 `P{n}=`，并给用户发一条提醒。
+   * 关闭时跨会话卡一律 `P{n}=`，与历史行为一致。
+   */
+  crossSessionBareReply: boolean;
+  /**
    * Background-task completion/error notices for non-current sessions.
    * Independent of `crossSessionNotify` (which now only gates decision
    * cards); default off so only decision cards reach WeChat unless enabled.
@@ -299,6 +308,7 @@ export function defaultConfig(): WeChatDSHConfig {
     cwd: process.cwd(),
     textChunkLimit: 4000,
     crossSessionNotify: false,
+    crossSessionBareReply: false,
     notifyTaskEvents: false,
     // The notice stays a one-glance card by default; the full answer is opt-in
     // (`notifyTaskFullReply`).

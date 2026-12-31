@@ -34,7 +34,11 @@ import { formatForWeChat } from "../adapter/outbound.js";
 import { ExecutionProcess } from "../adapter/process-format.js";
 import type { AssistantStreamFrame, OutputContentBlock, ToolCallData, ToolResultData } from "../dsh/types.js";
 import { formatQuestionForWeChat, parseQuestionReply, buildAnswer } from "../adapter/question-format.js";
-import { formatApprovalCard, parseApprovalReply } from "../adapter/approval-format.js";
+import {
+  formatApprovalCard,
+  isExactBareApprovalReply,
+  parseApprovalReply,
+} from "../adapter/approval-format.js";
 import { AgentStore, type BridgeContext, type SessionReplaceReason } from "../dsh/sessions.js";
 import { DshOps } from "../dsh/ops.js";
 import type {
@@ -334,6 +338,10 @@ interface PendingQuestion {
   settled: boolean;
   settleWechat: ((answer: AskUserQuestionAnswer) => void) | null;
   cancelWechat: ((reason: unknown) => void) | null;
+  /** True when the latest full card push advertised a direct (bare) reply. */
+  barePrompted?: boolean;
+  /** Whether the "cards are no longer lone" notice was already sent. */
+  bareRevokedNotified?: boolean;
 }
 
 /**
@@ -423,6 +431,10 @@ interface PendingApproval {
   askedAt: number;
   settled: boolean;
   settleWechat: ((outcome: "allowed-once" | "rejected") => void) | null;
+  /** True when the latest full card push advertised a direct (bare) reply. */
+  barePrompted?: boolean;
+  /** Whether the "cards are no longer lone" notice was already sent. */
+  bareRevokedNotified?: boolean;
 }
 
 /**
@@ -1898,6 +1910,13 @@ export class WeChatDSHBridge {
     if (patch.mediaMergeEnabled === false) {
       await this.flushAllMergedText("config-media-merge-off");
     }
+    // A bare-reply switch change can turn an already-pushed lone card into a
+    // "use P{n}=" card (or back); reconcile tells the user when that happens.
+    if (patch.crossSessionBareReply !== undefined) {
+      for (const user of this.state.all()) {
+        await this.reconcileBareCards(user.userId);
+      }
+    }
 
     const editable: Record<string, unknown> = {};
     for (const key of EDITABLE_KEYS) {
@@ -2059,9 +2078,11 @@ export class WeChatDSHBridge {
         (isBypassSlashCommand(text) || this.isBypassableNativeCommand(text)));
 
     // Answerable cards: current session always; other sessions only while
-    // the decision gate is on. A lone background card must not swallow a
-    // bare reply — those need `P{n}=`. `/rq` closes current-session cards;
-    // `P1=/rq` closes that numbered card (question or approval).
+    // the decision gate is on. Current-session cards always accept bare
+    // replies. A lone cross-session card does too, but only when the
+    // `crossSessionBareReply` switch is on AND the card was pushed with the
+    // direct-reply prompt. `/rq` closes current-session cards; `P1=/rq`
+    // closes that numbered card (question or approval).
     const approvals = this.answerableApprovals(userId);
     const questions = this.answerableQuestions(userId);
     const current = this.pendingCardsForCurrentSession(userId);
@@ -2093,6 +2114,35 @@ export class WeChatDSHBridge {
       }
       await this.handleQuestionReply(userId, text);
       return;
+    }
+
+    // A lone cross-session card may be answered without `P{n}=` when the
+    // switch is on and the card was pushed with the direct-reply prompt.
+    // Approval cards only claim exact bare keywords so ordinary chat still
+    // reaches the current session; a lone question card owns its bare text
+    // (the card warns about that).
+    if (!bypassCard) {
+      const solo = this.bareSoloCard(userId);
+      if (solo) {
+        const indices = this.cardIndices(userId);
+        if (solo.kind === "approval" && text && isExactBareApprovalReply(text)) {
+          const lower = text.trim().toLowerCase();
+          const reply = lower === "1" || lower === "once" ? "once" : "reject";
+          await this.applyApprovalDecisions(
+            userId,
+            [solo.card],
+            [{ rpcId: solo.card.rpcId, reply }],
+            [],
+            indices,
+            false,
+          );
+          return;
+        }
+        if (solo.kind === "question" && text !== null && text.trim() !== "") {
+          await this.answerOneQuestion(userId, solo.card, text, indices, false);
+          return;
+        }
+      }
     }
 
     // Auto-flush cached outbound on any user message — except an explicit
@@ -3097,7 +3147,7 @@ export class WeChatDSHBridge {
           if (!this.notifyTaskEventsEnabled()) continue;
           const ctx = await this.sessionContextLabel(sessionId);
           const suffix = this.previewSuffix(sessionId);
-          const body = ctx + "\n✅ 任务已完成" + suffix + "\n发送 /session switch <编号> 切换查看。";
+          const body = ctx + "\n✅ 任务已完成" + suffix + "\n👉 发送 /session switch <编号> 切换查看。";
           const holdMode = this.isMinimal();
           // The immediate path must confirm reachability BEFORE claiming the
           // dedupe slot: marking while unreachable and then bailing out would
@@ -3664,6 +3714,7 @@ export class WeChatDSHBridge {
     if (userState?.sessionId === sessionId || this.shouldNotifyCrossSession(userId)) {
       this.pushCardOnce(userId, rpcId, () => this.sendApprovalCard(userId, card));
     }
+    void this.reconcileBareCards(userId);
 
     const gui = Promise.resolve()
       .then(() => next())
@@ -3738,6 +3789,7 @@ export class WeChatDSHBridge {
     if (userState?.sessionId === sessionId || this.shouldNotifyCrossSession(userId)) {
       this.pushCardOnce(userId, rpcId, () => this.sendQuestionCard(userId, card, questions));
     }
+    void this.reconcileBareCards(userId);
 
     type QuestionWinner =
       | { source: "gui"; answer: AskUserQuestionAnswer }
@@ -3812,6 +3864,7 @@ export class WeChatDSHBridge {
         if (userState?.sessionId === sessionId || this.shouldNotifyCrossSession(userId)) {
           this.pushCardOnce(userId, frame.rpcId, () => this.sendApprovalCard(userId, card));
         }
+        void this.reconcileBareCards(userId);
         break;
       }
       case "approval/resolved": {
@@ -3855,6 +3908,7 @@ export class WeChatDSHBridge {
         if (userState?.sessionId === sessionId || this.shouldNotifyCrossSession(userId)) {
           this.pushCardOnce(userId, frame.rpcId, () => this.sendQuestionCard(userId, card, questions));
         }
+        void this.reconcileBareCards(userId);
         break;
       }
       case "question/resolved": {
@@ -3916,18 +3970,37 @@ export class WeChatDSHBridge {
 
   /**
    * Send one mirrored approval card with its session provenance header.
-   * The P{n} number is the card's index across answerable approvals
-   * (current session, plus other sessions while the decision gate is on).
+   * The P{n} number is the card's global index across answerable cards
+   * (questions first, then approvals — see `answerableCards`).
    */
   private async sendApprovalCard(userId: string, card: PendingApproval): Promise<void> {
     this.flushProcess(card.sessionId, userId);
     const context = await this.sessionContextLabel(card.sessionId);
     const { index, total } = this.pnOfCard(userId, "approval", card.rpcId);
     const currentId = this.state.getUser(userId)?.sessionId;
-    const note = currentId && card.sessionId === currentId
-      ? ""
-      : `\n\n（❗来自其他会话 — 回复 P${index}=1 允许 / P${index}=2 拒绝；P${index}=/rq 关闭此卡。直接打字会发给当前会话。）`;
-    await this.sendReply(userId, `${context}\n${formatApprovalCard(card, index, total)}${note}`);
+    const isForeign = Boolean(currentId && card.sessionId !== currentId);
+    const all = this.answerableCards(userId);
+    const bareNow =
+      isForeign
+      && this.crossSessionBareReplyEnabled()
+      && this.shouldNotifyCrossSession(userId)
+      && all.length === 1;
+    // A sole current-session card also advertises "reply directly"; remember
+    // that if a later session switch turns it into a lone cross-session card.
+    card.barePrompted = bareNow || (!isForeign && all.length === 1);
+    const mixedSessions = !isForeign && all.some((c) => c.card.sessionId !== card.sessionId);
+    const note =
+      isForeign && bareNow
+        ? `\n\n（❗来自其他会话 — 当前仅此一张待处理卡片；出现其他待处理卡片后需改用 P 编号。）`
+        : "";
+    await this.sendReply(
+      userId,
+      `${context}\n${formatApprovalCard(card, index, total, {
+        crossSession: isForeign,
+        bareReply: bareNow,
+        mixedSessions,
+      })}${note}`,
+    );
   }
 
   /**
@@ -3945,20 +4018,111 @@ export class WeChatDSHBridge {
     const { index, total } = this.pnOfCard(userId, "question", card.rpcId);
     const header = total > 1 ? `❓ 提问卡 ${index}/${total}` : "❓ 提问";
     const currentId = this.state.getUser(userId)?.sessionId;
-    const foreign = currentId && card.sessionId !== currentId
-      ? `\n\n（❗来自其他会话 — 回复 P${index}=… 指定本卡，例如 P${index}=1；P${index}=/rq 关闭此卡。直接打字会发给当前会话。）`
-      : "";
-    const tip = !foreign && total > 1
+    const isForeign = Boolean(currentId && card.sessionId !== currentId);
+    const all = this.answerableCards(userId);
+    const bareNow =
+      isForeign
+      && this.crossSessionBareReplyEnabled()
+      && this.shouldNotifyCrossSession(userId)
+      && all.length === 1;
+    card.barePrompted = bareNow || (!isForeign && all.length === 1);
+    // Cross-session question hints already carry their reply grammar and the
+    // "from another session" note, so no repeated footer here. A current
+    // question card only needs the numbered tip when there are several
+    // current-session questions (a cross-session card beside it does not make
+    // the bare reply ambiguous).
+    const currentQuestions = this.pendingCardsForCurrentSession(userId).questions.length;
+    const tip = !isForeign && currentQuestions > 1
       ? `\n\n此卡编号 P${index}：回复 P${index}=… 指定本卡；P${index}=/rq 关闭此卡。`
       : "";
-    await this.sendReply(userId, `${header}\n${context}\n${formatQuestionForWeChat(questions)}${foreign}${tip}`);
+    const body = formatQuestionForWeChat(
+      questions,
+      isForeign ? (bareNow ? { crossSessionBare: true } : { crossSessionIndex: index }) : undefined,
+    );
+    await this.sendReply(userId, `${header}\n${context}\n${body}${tip}`);
+  }
+
+  /** Whether a lone cross-session card may accept a bare reply. Default off. */
+  private crossSessionBareReplyEnabled(): boolean {
+    const stored = this.configStore?.stored().crossSessionBareReply;
+    return (stored ?? this.config.crossSessionBareReply) === true;
+  }
+
+  /**
+   * The sole answerable card when it belongs to another session, the feature
+   * switch is on, and the card has actually been pushed to this user.
+   */
+  private soloAnswerableCard(userId: string):
+    | { kind: "question"; card: PendingQuestion; index: number }
+    | { kind: "approval"; card: PendingApproval; index: number }
+    | undefined {
+    if (!this.crossSessionBareReplyEnabled() || !this.shouldNotifyCrossSession(userId)) return undefined;
+    const all = this.answerableCards(userId);
+    if (all.length !== 1) return undefined;
+    const entry = all[0]!;
+    const currentId = this.state.getUser(userId)?.sessionId;
+    if (currentId && entry.card.sessionId === currentId) return undefined;
+    if (!this.isCardPushed(userId, entry.card.rpcId)) return undefined;
+    const { index } = this.pnOfCard(userId, entry.kind, entry.card.rpcId);
+    if (entry.kind === "question") return { kind: "question", card: entry.card, index };
+    return { kind: "approval", card: entry.card, index };
+  }
+
+  /** Same as {@link soloAnswerableCard}, but the card must have been pushed as direct-replyable. */
+  private bareSoloCard(userId: string):
+    | { kind: "question"; card: PendingQuestion; index: number }
+    | { kind: "approval"; card: PendingApproval; index: number }
+    | undefined {
+    const solo = this.soloAnswerableCard(userId);
+    return solo && solo.card.barePrompted === true ? solo : undefined;
+  }
+
+  /**
+   * Tell the user when a card that was pushed as "just reply directly" stops
+   * being the only pending card. Called after card arrival/removal, gate
+   * changes, session switches and config updates.
+   */
+  private async reconcileBareCards(userId: string): Promise<void> {
+    if (!this.crossSessionBareReplyEnabled() || !this.shouldNotifyCrossSession(userId)) return;
+    const all = this.answerableCards(userId);
+    if (all.length === 0) return;
+    const currentId = this.state.getUser(userId)?.sessionId;
+    for (const entry of all) {
+      const card = entry.card;
+      if (!card.barePrompted || !this.isCardPushed(userId, card.rpcId)) continue;
+      const foreign = !currentId || card.sessionId !== currentId;
+      if (foreign && all.length === 1) {
+        card.bareRevokedNotified = false;
+        continue;
+      }
+      if (!foreign) {
+        card.bareRevokedNotified = false;
+        continue;
+      }
+      if (all.length > 1 && !card.bareRevokedNotified) {
+        card.bareRevokedNotified = true;
+        const { index } = this.pnOfCard(userId, entry.kind, card.rpcId);
+        if (entry.kind === "approval") {
+          await this.sendReply(
+            userId,
+            `⚠️ 待处理卡片变多了，之前的跨会话权限卡（${entry.card.toolName}）现在请改用 P${index}=1 / P${index}=2 回复；直接回 1 或 2 只对当前会话生效。`,
+          );
+        } else {
+          await this.sendReply(
+            userId,
+            `⚠️ 待处理卡片变多了，之前的跨会话提问卡现在请改用 P${index}=… 回复；直接回复只对当前会话生效。`,
+          );
+        }
+      }
+    }
   }
 
   /**
    * Whether cross-session notifications are enabled (single-user: global only).
    */
   private shouldNotifyCrossSession(_userId: string): boolean {
-    return this.config.crossSessionNotify === true;
+    const stored = this.configStore?.stored().crossSessionNotify;
+    return (stored ?? this.config.crossSessionNotify) === true;
   }
 
   private async resolveCrossSessionRecipients(sessionId: string): Promise<UserState[]> {
@@ -4029,7 +4193,7 @@ export class WeChatDSHBridge {
     if (recipients.length === 0) return;
     const context = await this.sessionContextLabel(sessionId);
     const previewSuffix = this.previewSuffix(sessionId);
-    const body = context + "\n✅ 任务已完成" + previewSuffix + "\n发送 /session switch <编号> 切换查看。";
+    const body = context + "\n✅ 任务已完成" + previewSuffix + "\n👉 发送 /session switch <编号> 切换查看。";
     for (const user of recipients) {
       if (user.sessionId === sessionId) continue;
       if (!this.notifyTaskEventsEnabled()) continue;
@@ -4295,10 +4459,10 @@ export class WeChatDSHBridge {
         continue;
       }
       if (target.kind === "question") {
-        await this.answerOneQuestion(userId, target.card, part.rest, indices);
+        await this.answerOneQuestion(userId, target.card, part.rest, indices, true);
       } else {
         const { decisions, warnings } = parseApprovalReply(part.rest, [target.card]);
-        await this.applyApprovalDecisions(userId, [target.card], decisions, warnings, indices);
+        await this.applyApprovalDecisions(userId, [target.card], decisions, warnings, indices, true);
       }
     }
   }
@@ -4328,12 +4492,12 @@ export class WeChatDSHBridge {
         return;
       }
       const { decisions, warnings } = parseApprovalReply(text, local);
-      await this.applyApprovalDecisions(userId, local, decisions, warnings, indices);
+      await this.applyApprovalDecisions(userId, local, decisions, warnings, indices, false);
       return;
     }
 
     const { decisions, warnings } = parseApprovalReply(text, list);
-    await this.applyApprovalDecisions(userId, list, decisions, warnings, indices);
+    await this.applyApprovalDecisions(userId, list, decisions, warnings, indices, true);
   }
 
   private async applyApprovalDecisions(
@@ -4342,6 +4506,7 @@ export class WeChatDSHBridge {
     decisions: Array<{ rpcId: string; reply: "once" | "reject" }>,
     warnings: string[],
     indices: ReadonlyMap<string, number>,
+    includePn: boolean,
   ): Promise<void> {
     const snapshot = [...list];
     for (const decision of decisions) {
@@ -4359,7 +4524,7 @@ export class WeChatDSHBridge {
       // notifyTaskEvents / silent: those gate *unsolicited* cross-session
       // notices, while this confirms an action the user just took — same
       // class as the existing `/rq` receipt.
-      const pn = indices.get(entry.rpcId);
+      const pn = includePn ? indices.get(entry.rpcId) : undefined;
       const label = decision.reply === "once" ? "✅ 已允许" : "⛔ 已拒绝";
       void this.sendReply(
         userId,
@@ -4408,9 +4573,15 @@ export class WeChatDSHBridge {
     const next = list.filter((c) => c.rpcId !== rpcId);
     if (next.length > 0) this.pendingApprovals.set(userId, next);
     else this.pendingApprovals.delete(userId);
+    void this.reconcileBareCards(userId);
   }
 
-  private async rejectOneApproval(userId: string, entry: PendingApproval, index: number): Promise<void> {
+  private async rejectOneApproval(
+    userId: string,
+    entry: PendingApproval,
+    index: number,
+    omitPn = false,
+  ): Promise<void> {
     this.removeApprovalCard(userId, entry.rpcId);
     const receipt = await this.respondApproval(entry, "rejected");
     if (index <= 0) return;
@@ -4418,7 +4589,10 @@ export class WeChatDSHBridge {
       await this.sendReply(userId, `ℹ️ 权限请求 ${entry.toolName} 已在其他端处理。`);
       return;
     }
-    await this.sendReply(userId, `✅ 已关闭权限卡 P${index}（${entry.toolName}）。`);
+    await this.sendReply(
+      userId,
+      omitPn ? `✅ 已关闭权限卡（${entry.toolName}）。` : `✅ 已关闭权限卡 P${index}（${entry.toolName}）。`,
+    );
   }
 
   // ─── Question replies ───
@@ -4458,7 +4632,7 @@ export class WeChatDSHBridge {
       answerText = text;
     }
 
-    await this.answerOneQuestion(userId, entry, answerText, indices);
+    await this.answerOneQuestion(userId, entry, answerText, indices, pn !== null);
   }
 
   private async answerOneQuestion(
@@ -4466,6 +4640,7 @@ export class WeChatDSHBridge {
     entry: PendingQuestion,
     answerText: string,
     indices: ReadonlyMap<string, number>,
+    includePn: boolean,
   ): Promise<void> {
     const parsed = parseQuestionReply(answerText, entry.items);
     this.removeQuestionCard(userId, entry.rpcId);
@@ -4480,7 +4655,7 @@ export class WeChatDSHBridge {
     // Direct receipt for the user's own answer — see the note in
     // `applyApprovalDecisions`: this confirms a just-taken action, so it is
     // not gated by the cross-session / silent switches.
-    const pn = indices.get(entry.rpcId);
+    const pn = includePn ? indices.get(entry.rpcId) : undefined;
     void this.sendReply(userId, pn === undefined ? "✅ 已回复提问卡。" : `✅ 已回复提问卡 P${pn}。`).catch(() => {});
   }
 
@@ -4512,6 +4687,14 @@ export class WeChatDSHBridge {
   private async rejectCurrentSessionCards(userId: string): Promise<void> {
     const { approvals, questions } = this.pendingCardsForCurrentSession(userId);
     if (approvals.length === 0 && questions.length === 0) {
+      // With the lone-cross-card feature on, `/rq` must close the single card
+      // whose prompt says "关闭：/rq" instead of claiming there is nothing.
+      const solo = this.soloAnswerableCard(userId);
+      if (solo) {
+        if (solo.kind === "question") await this.rejectOneQuestion(userId, solo.card, solo.index, true);
+        else await this.rejectOneApproval(userId, solo.card, solo.index, true);
+        return;
+      }
       await this.sendReply(userId, "✅ 当前会话没有待处理卡片。");
       return;
     }
@@ -4539,7 +4722,12 @@ export class WeChatDSHBridge {
     else await this.rejectOneApproval(userId, target.card, index);
   }
 
-  private async rejectOneQuestion(userId: string, entry: PendingQuestion, index: number): Promise<void> {
+  private async rejectOneQuestion(
+    userId: string,
+    entry: PendingQuestion,
+    index: number,
+    omitPn = false,
+  ): Promise<void> {
     this.removeQuestionCard(userId, entry.rpcId);
     if (!entry.settled) {
       entry.settled = true;
@@ -4563,7 +4751,9 @@ export class WeChatDSHBridge {
         }
       }
     }
-    if (index > 0) await this.sendReply(userId, `✅ 已关闭提问卡 P${index}。`);
+    if (index > 0) {
+      await this.sendReply(userId, omitPn ? "✅ 已关闭提问卡。" : `✅ 已关闭提问卡 P${index}。`);
+    }
   }
 
   /**
@@ -4599,6 +4789,7 @@ export class WeChatDSHBridge {
     const next = list.filter((c) => c.rpcId !== rpcId);
     if (next.length > 0) this.pendingQuestions.set(userId, next);
     else this.pendingQuestions.delete(userId);
+    void this.reconcileBareCards(userId);
   }
 
   // ─── Slash command handlers ───
@@ -4608,16 +4799,18 @@ export class WeChatDSHBridge {
       const on = this.shouldNotifyCrossSession(userId) ? "on" : "off";
       const task = this.notifyTaskEventsEnabled() ? "on" : "off";
       const detail = this.notifyTaskFullReplyEnabled() ? "full（完成提醒带全文）" : "summary（完成提醒带摘要）";
+      const bare = this.crossSessionBareReplyEnabled() ? "on" : "off";
       await this.sendReply(
         userId,
-        `🔔 跨会话决策推送: ${on}（任意会话的权限/提问卡整卡推送，微信直接回复）\n跨会话任务完成提醒: ${task}（${detail}）\n切换决策推送: /notify on|off\n切换任务提醒: /notify tasks on|off\n完成提醒详细程度: 见设置页「完整显示任务完成回复」`,
+        `🔔 跨会话决策推送: ${on}（任意会话的权限/提问卡整卡推送）\n单张跨会话卡直接回复: ${bare}（设置页开关，默认关闭）\n跨会话任务完成提醒: ${task}（${detail}）\n切换决策推送: /notify on|off\n切换任务提醒: /notify tasks on|off\n完成提醒详细程度: 见设置页「完整显示任务完成回复」`,
       );
       return;
     }
     if (cmd.kind === "on") {
       this.persistEditable({ crossSessionNotify: true });
-      await this.sendReply(userId, "✅ 跨会话决策推送已开启。后台权限/提问卡会整卡推到微信，直接回复即可。");
+      await this.sendReply(userId, "✅ 跨会话决策推送已开启。后台权限/提问卡会整卡推到微信，按卡片提示回复即可。");
       await this.flushUnseenCardsForUser(userId);
+      await this.reconcileBareCards(userId);
       return;
     }
     if (cmd.kind === "off") {
@@ -5071,6 +5264,7 @@ export class WeChatDSHBridge {
     }
     this.state.update(user.userId, { cwd: workspacePath, cwdExplicit: true, sessionId: user.sessionId });
     this.trackWatchedSession(user.userId, user.sessionId);
+    void this.reconcileBareCards(user.userId);
     return user.sessionId;
   }
 
@@ -5303,6 +5497,7 @@ export class WeChatDSHBridge {
         }
         this.state.update(user.userId, { sessionId: user.sessionId, cwd: user.cwd, cwdExplicit: user.cwdExplicit });
         this.trackWatchedSession(user.userId, user.sessionId);
+        void this.reconcileBareCards(user.userId);
         // Do not replace-on-failure here: the user asked for this exact
         // session. A corrupt target stays bound so `/s new` can mint a
         // replacement instead of silently swapping ids on switch.
@@ -5371,6 +5566,7 @@ export class WeChatDSHBridge {
           user.sessionId = blank;
           this.state.update(user.userId, { sessionId: user.sessionId });
           this.trackWatchedSession(user.userId, blank);
+          void this.reconcileBareCards(user.userId);
           const { agent } = await this.agents.ensure(user, { replaceOnResumeFailure: true });
           this.persistSessionBinding(user);
           if (agent && user.sessionId === blank) {
@@ -5528,6 +5724,7 @@ export class WeChatDSHBridge {
     user.sessionId = childId;
     this.state.update(user.userId, { sessionId: childId });
     this.trackWatchedSession(user.userId, childId);
+    void this.reconcileBareCards(user.userId);
     // The host created the child's Agent inside `fork`, so this normally hits
     // the live path; it still covers a deployment that only persisted it.
     const { agent } = await this.agents.ensure(user);
@@ -5691,6 +5888,7 @@ export class WeChatDSHBridge {
     this.clearSessionOutput(user.sessionId);
     user.sessionId = "";
     this.state.update(user.userId, { sessionId: "" });
+    void this.reconcileBareCards(user.userId);
     const { agent } = await this.agents.ensure(user);
     this.persistSessionBinding(user);
     if (!agent) {
@@ -6813,7 +7011,12 @@ export class WeChatDSHBridge {
     if (approvals.length === 0 && questions.length === 0) return;
     const sessions = new Set([...approvals, ...questions].map((c) => c.sessionId)).size;
     const scope = sessions > 1 ? "（可能跨会话）" : "";
-    await this.sendReply(userId, `⏳ 当前有 ${approvals.length + questions.length} 张待处理卡片${scope}，完整内容如下（直接回复即可，多卡请用 P{n}=… 指定编号）：`);
+    const currentId = this.state.getUser(userId)?.sessionId;
+    const hasForeign = [...approvals, ...questions].some((c) => c.sessionId !== currentId);
+    const how = hasForeign
+      ? "当前会话卡直接回复，跨会话卡请用 P{n}=… 指定"
+      : "直接回复即可，多卡请用 P{n}=… 指定编号";
+    await this.sendReply(userId, `⏳ 当前有 ${approvals.length + questions.length} 张待处理卡片${scope}，完整内容如下（${how}）：`);
     for (const card of approvals) {
       await this.sendApprovalCard(userId, card);
     }

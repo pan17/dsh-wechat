@@ -733,6 +733,7 @@ window.__ModuleLoader__.load({
 			return {
 				cwd: form.cwd.trim(),
 				crossSessionNotify: !!form.crossSessionNotify,
+				crossSessionBareReply: !!form.crossSessionBareReply,
 				notifyTaskEvents: !!form.notifyTaskEvents,
 				notifyTaskFullReply: !!form.notifyTaskFullReply,
 				workSteps: normalizeWorkSteps(form.workSteps),
@@ -872,6 +873,7 @@ window.__ModuleLoader__.load({
 					setForm((prev) => prev ?? {
 						cwd: r.body.config?.cwd ?? "",
 						crossSessionNotify: !!r.body.config?.crossSessionNotify,
+						crossSessionBareReply: !!r.body.config?.crossSessionBareReply,
 						notifyTaskEvents: !!r.body.config?.notifyTaskEvents,
 						notifyTaskFullReply: !!r.body.config?.notifyTaskFullReply,
 						surfacePromptEnabled: !!r.body.config?.surfacePromptEnabled,
@@ -1055,7 +1057,7 @@ window.__ModuleLoader__.load({
 					: "已关闭 · 每条消息各自一轮")
 				: "";
 			const deliverySummary = form
-				? `工作步骤 ${workStepsLabel(form.workSteps)} · 决策推送 ${onOff(form.crossSessionNotify)} · 任务提醒 ${onOff(form.notifyTaskEvents)}${form.notifyTaskEvents ? `（${form.notifyTaskFullReply ? "全文" : "摘要"}）` : ""} · 状态 ${form.statusMode === "full" ? "详细" : "简洁"}`
+				? `工作步骤 ${workStepsLabel(form.workSteps)} · 决策推送 ${onOff(form.crossSessionNotify)} · 单卡直回 ${onOff(form.crossSessionBareReply)} · 任务提醒 ${onOff(form.notifyTaskEvents)}${form.notifyTaskEvents ? `（${form.notifyTaskFullReply ? "全文" : "摘要"}）` : ""} · 状态 ${form.statusMode === "full" ? "详细" : "简洁"}`
 				: "";
 			const mediaSummary = form
 				? (form.mediaMergeEnabled
@@ -1249,10 +1251,16 @@ window.__ModuleLoader__.load({
 									onChange: (value) => setForm({ ...form, workSteps: value }),
 								})),
 							createElement("div", { className: "wx_toggles" },
-								createElement("label", { className: "wx_check" },
-									createElement("input", { type: "checkbox", checked: !!form?.crossSessionNotify, onChange: (e) => setForm({ ...form, crossSessionNotify: e.target.checked }) }),
-									createElement("span", null, "跨会话决策推送"),
-									createElement(HelpTip, { text: "别的会话（不是你现在聊的这个）需要你拍板的权限卡、提问卡，也整张推到微信，你可以直接回复。默认关闭。" })),
+								createElement("div", { className: "wx_cell" },
+									createElement("label", { className: "wx_check" },
+										createElement("input", { type: "checkbox", checked: !!form?.crossSessionNotify, onChange: (e) => setForm({ ...form, crossSessionNotify: e.target.checked }) }),
+										createElement("span", null, "跨会话决策推送"),
+										createElement(HelpTip, { text: "别的会话（不是你现在聊的这个）需要你拍板的权限卡、提问卡，也整张推到微信，你可以直接回复。默认关闭。" })),
+									createElement("div", { className: "wx_dep" },
+										createElement("label", { className: "wx_check" },
+											createElement("input", { type: "checkbox", checked: !!form?.crossSessionBareReply, onChange: (e) => setForm({ ...form, crossSessionBareReply: e.target.checked }), disabled: !form?.crossSessionNotify }),
+											createElement("span", null, "单张跨会话卡可直接回复"),
+											createElement(HelpTip, { text: "默认关闭。打开后，别的会话只剩一张待处理卡时，可以直接回复（权限卡回 1 / 2，提问卡直接答），不用写 P 编号；一旦当前会话或别的会话又来了卡，这张卡就改为需要 P 编号，并提醒你一句。只在上面「跨会话决策推送」打开时生效。" })))),
 								// 「任务完成提醒」和它的子项占同一个网格格子：双列网格按
 								// 行填装，子项若是网格的独立子元素（哪怕 grid-column:1/-1
 								// 占满整行），也会落到下一行、视觉上跑到左列「跨会话决策

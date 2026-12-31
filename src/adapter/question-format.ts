@@ -42,6 +42,20 @@ export interface ParseResult {
 
 // ─── Public: format ───
 
+export interface QuestionFormatOptions {
+  /**
+   * Global `P{n}` number of this card among answerable cards when it belongs
+   * to a session other than the current one. Cross-session cards only accept
+   * `P{n}=…` / `P{n}=/rq` replies, so bare-reply hints must not appear.
+   */
+  crossSessionIndex?: number;
+  /**
+   * True when this lone cross-session card accepts bare answers and `/rq`.
+   * Renders the normal direct-reply grammar with a cross-session notice.
+   */
+  crossSessionBare?: boolean;
+}
+
 /**
  * Render a question (or set of questions) as a WeChat-friendly plain-text
  * message. The output stays within the 4000-char WeChat chunk limit and
@@ -49,10 +63,11 @@ export interface ParseResult {
  */
 export function formatQuestionForWeChat(
   items: ReadonlyArray<AskUserQuestionItem>,
+  options?: QuestionFormatOptions,
 ): string {
   if (items.length === 0) return "";
-  if (items.length === 1) return formatSingle(items[0]!);
-  return formatMulti(items);
+  if (items.length === 1) return formatSingle(items[0]!, options);
+  return formatMulti(items, options);
 }
 
 // ─── Public: parse ───
@@ -103,7 +118,7 @@ export function parseQuestionReply(
 
 // ─── Internal: format helpers ───
 
-function formatSingle(q: AskUserQuestionItem): string {
+function formatSingle(q: AskUserQuestionItem, options?: QuestionFormatOptions): string {
   const lines: string[] = [];
   lines.push(`❓ [${q.header ?? "提问"}]`);
   lines.push(q.question);
@@ -111,11 +126,11 @@ function formatSingle(q: AskUserQuestionItem): string {
   lines.push("");
   appendOptions(lines, q);
   lines.push("");
-  lines.push(buildHint(q));
+  lines.push(buildHint(q, options));
   return lines.join("\n");
 }
 
-function formatMulti(items: ReadonlyArray<AskUserQuestionItem>): string {
+function formatMulti(items: ReadonlyArray<AskUserQuestionItem>, options?: QuestionFormatOptions): string {
   const total = items.length;
   const lines: string[] = [];
   for (let i = 0; i < total; i++) {
@@ -128,7 +143,7 @@ function formatMulti(items: ReadonlyArray<AskUserQuestionItem>): string {
     if (i < total - 1) lines.push("");
   }
   lines.push("");
-  lines.push(buildMultiHint(items));
+  lines.push(buildMultiHint(items, options));
   return lines.join("\n");
 }
 
@@ -145,7 +160,35 @@ function appendOptions(lines: string[], q: AskUserQuestionItem): void {
   }
 }
 
-function buildHint(q: AskUserQuestionItem): string {
+function buildHint(q: AskUserQuestionItem, options?: QuestionFormatOptions): string {
+  const crossSessionIndex = options?.crossSessionIndex;
+  if (options?.crossSessionBare === true) {
+    const choices = q.options ?? [];
+    let base: string;
+    if (choices.length === 0) {
+      base = "💡 本卡来自其他会话，当前仅此一张待处理卡片：直接回复你的答案（不会发给当前会话）。";
+    } else if (q.multiSelect === true) {
+      const sample = choices.length >= 3 ? "1, 3" : choices.length >= 2 ? "1, 2" : "1";
+      base = `💡 本卡来自其他会话，当前仅此一张待处理卡片：回复选项编号（如 1），多选用 ${sample}，也可以直接打自己的话（不会发给当前会话）。`;
+    } else {
+      base = "💡 本卡来自其他会话，当前仅此一张待处理卡片：回复选项编号（如 1），也可以直接打自己的话（不会发给当前会话）。";
+    }
+    return base + "\n   跳过：发送 `/rq` 关闭此卡。";
+  }
+  if (crossSessionIndex !== undefined) {
+    const p = `P${crossSessionIndex}`;
+    const options = q.options ?? [];
+    let base: string;
+    if (options.length === 0) {
+      base = `💡 本卡来自其他会话，请用 ${p}=你的答案 回复（如 ${p}=可以）。`;
+    } else if (q.multiSelect === true) {
+      const sample = options.length >= 3 ? "1, 3" : options.length >= 2 ? "1, 2" : "1";
+      base = `💡 本卡来自其他会话，请回复 ${p}=选项编号（如 ${p}=1），多选用 ${p}=${sample}，自定义文字用 ${p}=你的想法。`;
+    } else {
+      base = `💡 本卡来自其他会话，请回复 ${p}=选项编号（如 ${p}=1），自定义文字用 ${p}=你的想法。`;
+    }
+    return base + `\n   跳过：发送 ${p}=/rq 关闭此卡（直接打字会发给当前会话）。`;
+  }
   const base =
     (q.options?.length ?? 0) === 0
       ? "💡 直接回复你的答案。"
@@ -153,9 +196,41 @@ function buildHint(q: AskUserQuestionItem): string {
   return base + "\n   跳过：发送 `/rq` 关闭当前会话此卡。";
 }
 
-function buildMultiHint(items: ReadonlyArray<AskUserQuestionItem>): string {
+function buildMultiHint(items: ReadonlyArray<AskUserQuestionItem>, options?: QuestionFormatOptions): string {
+  const crossSessionIndex = options?.crossSessionIndex;
+  const crossSessionBare = options?.crossSessionBare === true;
+  if (crossSessionIndex !== undefined && !crossSessionBare) {
+    const p = `P${crossSessionIndex}`;
+    // Every example below is copy-pasteable verbatim: the bridge splits the
+    // outer `P{n}=` first and parses the rest as this card's Qn / dash grammar.
+    // Option indices must exist on each question (out-of-range numbers become
+    // custom text rather than picking an option).
+    const optionExample = items
+      .slice(0, 2)
+      .map((q, i) => {
+        const len = q.options?.length ?? 0;
+        return len > 0 ? `Q${i + 1}=${Math.min(i + 1, len)}` : `Q${i + 1}-你的想法`;
+      })
+      .join(" ");
+    const lines = [
+      `💡 本卡来自其他会话，请用 ${p}= 回复本卡（Q1/Q2 指本卡里的第几题）：`,
+      `   • 逐题选项：${p}=${optionExample}`,
+      `   • 自定义文字：${p}=Q1-我的想法 Q2-补充说明`,
+    ];
+    // Only print a numeric shorthand whose indices exist on every question —
+    // an out-of-range number would silently turn into custom text instead.
+    const canShorthand = items.every((q, i) => (q.options?.length ?? 0) >= i + 1);
+    if (canShorthand) {
+      lines.push(`   • 简写（按顺序）：${p}=1 --- 2${items.length === 3 ? " --- 3" : ""}`);
+    }
+    lines.push(`   跳过：发送 ${p}=/rq 关闭此卡（直接打字会发给当前会话）。`);
+    return lines.join("\n");
+  }
+  const bareNote = crossSessionBare
+    ? "💡 本卡来自其他会话，当前仅此一张待处理卡片，直接回复本卡（不会发给当前会话）：选选项用 Q{n}={值}，自定义用 Q{n}-{文字}（空格分隔，顺序不限）："
+    : "💡 回复格式：选选项用 Q{n}={值}，自定义用 Q{n}-{文字}（空格分隔，顺序不限）：";
   const lines: string[] = [
-    "💡 回复格式：选选项用 Q{n}={值}，自定义用 Q{n}-{文字}（空格分隔，顺序不限）：",
+    bareNote,
   ];
   if (items.length === 2) {
     lines.push("   • 单选：Q1=1 Q2=2");
@@ -167,9 +242,12 @@ function buildMultiHint(items: ReadonlyArray<AskUserQuestionItem>): string {
   }
   lines.push("   标记两侧空格可忽略：Q1 = 1、Q1 =1、Q1= 1 都可以。");
   lines.push("");
-  lines.push("   跳过：发送 `/rq` 关闭当前会话的卡。");
-  lines.push("");
-  lines.push("   简写（按顺序）：1 --- 2 --- 3");
+  lines.push(crossSessionBare ? "   跳过：发送 `/rq` 关闭此卡。" : "   跳过：发送 `/rq` 关闭当前会话的卡。");
+  // Only print a numeric shorthand whose indices exist on every question.
+  if (items.every((q, i) => (q.options?.length ?? 0) >= i + 1)) {
+    lines.push("");
+    lines.push(`   简写（按顺序）：${items.map((_, i) => i + 1).join(" --- ")}`);
+  }
   return lines.join("\n");
 }
 

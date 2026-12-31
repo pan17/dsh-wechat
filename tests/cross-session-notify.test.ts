@@ -174,8 +174,10 @@ describe("cross-session gates: cards on, tasks off", () => {
     const card = texts.find((t: string) => t.includes("pwsh"));
     expect(card).toBeDefined();
     expect(card).toContain("权限");
-    expect(card).toContain("❗来自其他会话");
-    expect(card).toContain("P1=1");
+    expect(card).toContain("❗来自其他会话 — 回复 P1=1 允许 / P1=2 拒绝；关闭 P1=/rq");
+    // The reply instruction lives in the card body only; no duplicated footer.
+    expect(card!.match(/P1=1 允许/g)).toHaveLength(1);
+    expect(card).not.toContain("与 DSH 界面同款卡片");
   });
 
   it("turn/end and error stay silent while tasks are off", async () => {
@@ -942,7 +944,8 @@ describe("WeChat-answer receipts are not gated by the cross-session switches", (
     await bridge.handleMessage(wechatText("1"));
     await (bridge as any).outboundSerial;
 
-    expect(receiptTexts().some((t: string) => t.includes("已允许权限卡 P1（pwsh）。"))).toBe(true);
+    expect(receiptTexts().some((t: string) => t.includes("已允许（pwsh）。"))).toBe(true);
+    expect(receiptTexts().some((t: string) => t.includes("权限卡 P1"))).toBe(false);
   });
 
   it("both gates off: answering a current-session question still confirms it", async () => {
@@ -954,7 +957,8 @@ describe("WeChat-answer receipts are not gated by the cross-session switches", (
     await bridge.handleMessage(wechatText("2"));
     await (bridge as any).outboundSerial;
 
-    expect(receiptTexts().some((t: string) => t.includes("已回复提问卡 P1。"))).toBe(true);
+    expect(receiptTexts().some((t: string) => t.includes("已回复提问卡。"))).toBe(true);
+    expect(receiptTexts().some((t: string) => t.includes("提问卡 P1"))).toBe(false);
   });
 
   it("a current-session card carries no cross-session warning marker", async () => {

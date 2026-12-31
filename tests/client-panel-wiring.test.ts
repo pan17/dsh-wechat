@@ -30,6 +30,7 @@ const client = readFileSync(fileURLToPath(new URL("../src/client.js", import.met
 /** Every toggle the WeChat panel renders as a checkbox. */
 const RENDERED_TOGGLES = [
   "crossSessionNotify",
+  "crossSessionBareReply",
   "notifyTaskEvents",
   // 完成提醒带全文还是摘要 (gated by notifyTaskEvents, default摘要).
   "notifyTaskFullReply",
@@ -317,6 +318,22 @@ describe("settings panel grouping", () => {
     expect(client).toContain('? "全文" : "摘要"');
   });
 
+  it("the 单张跨会话卡可直接回复 switch is inert until 跨会话决策推送 is on", () => {
+    expect(client).toContain("disabled: !form?.crossSessionNotify");
+  });
+
+  it("attaches the 单张跨会话卡可直接回复 switch to 跨会话决策推送 in the SAME grid cell", () => {
+    const parentAt = client.indexOf("checked: !!form?.crossSessionNotify");
+    const cellAt = client.lastIndexOf('className: "wx_cell"', parentAt);
+    const depAt = client.indexOf('className: "wx_dep"', parentAt);
+    const bareAt = client.indexOf("checked: !!form?.crossSessionBareReply", depAt);
+    expect(cellAt).toBeGreaterThan(-1);
+    expect(parentAt).toBeGreaterThan(cellAt);
+    expect(depAt).toBeGreaterThan(parentAt);
+    expect(bareAt).toBeGreaterThan(depAt);
+    expect(client.slice(depAt, bareAt + 200)).toContain("disabled: !form?.crossSessionNotify");
+  });
+
   it("attaches the 完整显示 switch to its parent toggle in the SAME grid cell", () => {
     // The delivery toggles are a TWO-COLUMN grid filled row by row. Two ways to
     // get this wrong, and both were shipped before the screenshot caught them:
@@ -329,9 +346,9 @@ describe("settings panel grouping", () => {
     // The only shape that keeps it under «跨会话任务完成提醒» is one wrapper
     // `.wx_cell` containing BOTH the parent label and the `.wx_dep` block, so
     // the pair occupies a single grid cell.
-    const cellAt = client.indexOf('className: "wx_cell"');
     const parentAt = client.indexOf("checked: !!form?.notifyTaskEvents");
-    const depAt = client.indexOf('className: "wx_dep"');
+    const cellAt = client.lastIndexOf('className: "wx_cell"', parentAt);
+    const depAt = client.indexOf('className: "wx_dep"', parentAt);
     const fullAt = client.indexOf("checked: !!form?.notifyTaskFullReply");
     expect(cellAt).toBeGreaterThan(-1);
     // Order inside the cell: wrapper → parent label → dep block → child input.

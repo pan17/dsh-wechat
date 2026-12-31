@@ -37,6 +37,8 @@ export interface PluginConfig {
   workSteps?: WorkStepsMode;
   /** Whole-answer completion notices (`notifyTaskEvents` must also be on). */
   notifyTaskFullReply?: boolean;
+  /** Bare replies for a lone cross-session card (default off). */
+  crossSessionBareReply?: boolean;
   finalOnlyIdleMs?: number;
   finalOnlyCeilingMs?: number;
   surfacePromptEnabled?: boolean;

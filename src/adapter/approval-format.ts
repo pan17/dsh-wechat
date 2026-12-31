@@ -32,9 +32,36 @@ const MAX_MESSAGE_LEN = 500;
 /** Soft cap on the full card size; headroom under WeChat's 2000-char limit. */
 const MAX_CARD_LEN = 1800;
 
+export interface ApprovalCardFormatOptions {
+  /** True when this card belongs to a session other than the user's current one. */
+  crossSession?: boolean;
+  /**
+   * True when this lone cross-session card accepts bare `1`/`2` (and `/rq`).
+   * Renders the direct-reply prompt instead of `P{n}=` instructions.
+   */
+  bareReply?: boolean;
+  /**
+   * True when a current-session card coexists with cards from other sessions.
+   * The direct-reply line is then the only unambiguous path for this card.
+   */
+  mixedSessions?: boolean;
+}
+
+/** True when the reply is an exact bare approval keyword/index (`1`, `2`, `once`, `reject`). */
+export function isExactBareApprovalReply(value: string): boolean {
+  const lower = value.trim().toLowerCase();
+  return lower === "1" || lower === "2" || lower === "once" || lower === "reject";
+}
+
 /** Render one approval frame as a WeChat-friendly card (GUI-equivalent info). */
-export function formatApprovalCard(entry: PendingApprovalCard, index?: number, total?: number): string {
+export function formatApprovalCard(
+  entry: PendingApprovalCard,
+  index?: number,
+  total?: number,
+  options?: ApprovalCardFormatOptions,
+): string {
   const lines: string[] = [];
+  const crossSession = options?.crossSession === true;
   const header =
     index !== undefined && total !== undefined && total > 1
       ? `🔒 权限 ${index}/${total}`
@@ -47,7 +74,12 @@ export function formatApprovalCard(entry: PendingApprovalCard, index?: number, t
 
   if (entry.reason) {
     lines.push("详情:");
-    lines.push(`  ${entry.reason}`);
+    // Leave room below for the reply instructions + footer so the 1800-char
+    // soft cap never slices off the "how to answer" lines.
+    const maxReason = MAX_CARD_LEN - 700;
+    const reason =
+      entry.reason.length > maxReason ? entry.reason.slice(0, maxReason - 1) + "…" : entry.reason;
+    lines.push(`  ${reason}`);
     lines.push("");
   }
 
@@ -56,16 +88,31 @@ export function formatApprovalCard(entry: PendingApprovalCard, index?: number, t
   lines.push("  2. reject — 拒绝这次调用");
   lines.push("");
 
-  if (index !== undefined && total !== undefined && total > 1) {
+  const pn = index ?? 1;
+  if (crossSession) {
+    if (options?.bareReply) {
+      // The caller only sets this while this card is the sole answerable card
+      // and the feature switch is on.
+      lines.push("回复：1 或 2；关闭：/rq");
+    } else if (total !== undefined && total > 1) {
+      // Cross-session cards are not settled by bare replies unless explicitly
+      // allowed above, so every hint here carries `P{n}=`.
+      lines.push(`💡 当前有 ${total} 张待处理卡片，本卡来自其他会话，请用编号回复：`);
+      lines.push(`  • P${pn}=1 允许 / P${pn}=2 拒绝；关闭 P${pn}=/rq`);
+      lines.push("  • 直接回 1 或 2、/rq 只对当前会话生效");
+    } else {
+      lines.push(`❗来自其他会话 — 回复 P${pn}=1 允许 / P${pn}=2 拒绝；关闭 P${pn}=/rq`);
+    }
+  } else if (index !== undefined && total !== undefined && total > 1) {
     lines.push(`💡 当前有 ${total} 张权限卡待处理。可发送：`);
+    if (options?.mixedSessions) {
+      lines.push(`  • 直接回 1 或 2 — 只作用于当前会话的权限卡`);
+    }
     lines.push(`  • P${index}=1 P${nextIndex(index)}=2 …  — 分别指定（跨会话必须用此格式）`);
     lines.push(`  • 1 | 2        — 仅当全部卡来自同一会话时对全部生效`);
   } else {
     lines.push("回复：1 或 2；关闭：/rq");
   }
-  lines.push("");
-  lines.push("（与 DSH 界面同款卡片，不会自动过期；任一端处理即可）");
-
   let card = lines.join("\n");
   if (card.length > MAX_CARD_LEN) {
     card = card.slice(0, MAX_CARD_LEN - 1) + "…";
